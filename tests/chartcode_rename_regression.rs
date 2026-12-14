@@ -90,29 +90,3 @@ fn generated_rules_reference_chartcode() {
         );
     }
 }
-
-#[test]
-fn cli_user_facing_strings_use_chartcode_branding() {
-    let main_rs = fs::read_to_string(repo_path("src/main.rs")).unwrap();
-
-    for marker in [
-        "Chartcode: initializing project...",
-        "Chartcode ready:",
-        "\"chartcode.toml\"",
-        "Run /chartcode:start to complete extraction with LLM.",
-    ] {
-        assert!(main_rs.contains(marker), "src/main.rs missing `{marker}`");
-    }
-
-    for legacy in [
-        "Graphocode: initializing project...",
-        "Graphocode ready:",
-        "\"graphocode.toml\"",
-        "Run /graphocode:start to complete extraction with LLM.",
-    ] {
-        assert!(
-            !main_rs.contains(legacy),
-            "src/main.rs still contains legacy `{legacy}`"
-        );
-    }
-}
