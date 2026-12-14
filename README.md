@@ -1,114 +1,216 @@
-<p align="center">
-  <h1 align="center">Chartcode</h1>
-</p>
+# Chartcode
 
-<p align="center">
-  <strong>Your AI coding agent doesn't understand your codebase. This fixes that.</strong>
-</p>
+[![CI](https://github.com/LeoBernazzoli/chartcode/actions/workflows/ci.yml/badge.svg)](https://github.com/LeoBernazzoli/chartcode/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
-<p align="center">
-  <a href="#the-problem">The Problem</a> &nbsp;&bull;&nbsp;
-  <a href="#what-chartcode-does">What It Does</a> &nbsp;&bull;&nbsp;
-  <a href="#how-it-works">How It Works</a> &nbsp;&bull;&nbsp;
-  <a href="#accuracy">Accuracy</a> &nbsp;&bull;&nbsp;
-  <a href="#get-started">Get Started</a>
-</p>
+**Show your AI coding agent what an edit will break, before it makes the edit.**
 
-<p align="center">
-  <a href="https://github.com/LeoBernazzoli/chartcode/stargazers"><img src="https://img.shields.io/github/stars/LeoBernazzoli/chartcode?style=flat" alt="Stars"></a>
-  <a href="https://github.com/LeoBernazzoli/chartcode/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
-  <a href="https://github.com/LeoBernazzoli/chartcode"><img src="https://img.shields.io/badge/lang-Rust-orange" alt="Rust"></a>
-</p>
+Chartcode indexes a codebase into a dependency graph with tree-sitter and
+plugs into Claude Code. Before every edit, the agent sees which files
+depend on the code it is about to change. Everything runs locally and
+deterministically, with no LLM calls and no network.
 
----
+```text
+$ chartcode impact password_hash
+## Impact: User.password_hash
 
-## The Problem
-
-AI coding agents break things. Not because they're bad at writing code, but because they're blind.
-
-They don't know that the function they're renaming is called from 14 other files. They don't know that the field they're deleting is read by a component on the other side of the codebase. They don't know that the class they're modifying has 122 fields and is the most connected entity in the entire project.
-
-They write code in the dark, and you pay the price.
-
-## What Chartcode Does
-
-Chartcode builds a **knowledge graph of your entire codebase** before your AI agent touches a single line.
-
-Every function, class, field, import, type annotation, keyword argument, and re-export is mapped. Every cross-file dependency is tracked. When your agent is about to edit a file, Chartcode tells it exactly what will break.
-
-No embeddings. No LLM calls. No cloud. Just deterministic code analysis powered by tree-sitter, running locally in milliseconds.
-
-## How It Works
-
-Chartcode runs as a **Claude Code plugin** (Codex support coming). Three things happen:
-
-**1. Bootstrap** &mdash; On first run, Chartcode parses every source file with tree-sitter and builds the dependency graph. A 900-file TypeScript + Python project takes about 10 seconds.
-
-**2. Path-specific rules** &mdash; For every file in your project, Chartcode generates a `.claude/rules/` file listing its entities, their reference counts, and which files depend on them. These rules load automatically when the AI opens that file.
-
-**3. Live impact analysis** &mdash; Before every Edit or Write, a PreToolUse hook runs impact analysis in ~50ms. The AI sees which files will be affected before it makes the change.
-
-The result: your AI agent knows, before writing a single character, that renaming `password_hash` will affect `auth/__init__.py`, `routes/auth.py`, and `tests/test_auth.py`.
-
-## Accuracy
-
-We tested against three open-source projects with manually verified ground truth:
-
-| Project | Entity | Files Found | True Refs | Accuracy |
-|---------|--------|------------|-----------|----------|
-| **FastAPI** | `Depends` | 128+ | 128 | 100% |
-| **FastAPI** | `FastAPI` | 435+ | 435 | 100% |
-| **tRPC** | `TRPCError` | 56 | 56 | 100% |
-| **tRPC** | `initTRPC` | 165 | 166 | 99% |
-| **httpx** | `Request` | 33 | 33 | 100% |
-| **httpx** | `TimeoutException` | 3 | 3 | 100% |
-
-Zero false positives. No LLM involved. Pure static analysis.
-
-Supported languages: **Python, TypeScript, JavaScript, Java, Go, Rust, C#**.
-
-## What It Catches
-
-Things your AI agent currently misses:
-
-- Cross-file field access (`user.password_hash` in `routes/auth.py` references `User.password_hash` in `models.py`)
-- Re-exports through `__init__.py` and barrel files (`from ._exceptions import *`)
-- Monorepo package imports (`import { TRPCError } from '@trpc/server'`)
-- Transitive dependencies (A imports B which re-exports from C)
-- Keyword argument writes (`create_user(password_hash=value)`)
-- Named import tracking (`from models import User, APIKey`)
-- TypeScript export specifiers (`export { TRPCError }`)
-
-## Get Started
-
-**As a Claude Code plugin:**
-
+**References (4):**
+- ← **app/auth.py** (reads) [File] in app/auth.py
+- ← **app/auth.py** (writes) [File] in app/auth.py
+- ← **app/models.py** (writes) [File] in app/models.py
+- ← **tests/test_auth.py** (reads) [File] in tests/test_auth.py
 ```
+
+## The problem
+
+AI coding agents break things. Not because they're bad at writing code,
+but because they're blind.
+
+They don't know that the function they're renaming is called from 14 other
+files. They don't know that the field they're deleting is read by a
+component on the other side of the codebase. They see the file in front of
+them, plus whatever they thought to search for, and they edit in the dark.
+You find out when the tests fail, or in production.
+
+Chartcode gives the agent the map: every definition in the project, every
+file that uses it, and a short warning in its context whenever an edit
+touches something other code depends on.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[Source files] -->|tree-sitter| B[Definitions and references]
+    B -->|import-aware resolution| C[(knowledge.kg)]
+    C --> D[".claude/rules/*.md"]
+    C --> E[PreToolUse hook]
+    F[Claude Code] -->|Edit / Write| E
+    E -->|impact report| F
+```
+
+1. **Index.** `chartcode init` parses every Python, TypeScript, JavaScript,
+   Go, Java, Rust and C# file with tree-sitter. Definitions (classes,
+   functions, methods, fields, ...) become nodes. References (calls, field
+   reads and writes, type uses, keyword arguments, imports) become edges
+   from the file that contains them. Each reference is resolved in the
+   closest scope that defines the name: the same file, then the files it
+   imports (including monorepo package names and one level of re-exports),
+   then the whole project, but only if the name is defined exactly once
+   there. Anything still ambiguous stays unlinked rather than guessed.
+   Indexing tRPC (940 files) takes about half a second on an Apple M6.
+2. **Rules.** `init` also writes `.claude/rules/`: a project map and the
+   recorded decisions, which load in every session, and a rule for each
+   source file with more than three definitions, listing how often each one
+   is referenced. Claude Code loads a file's rule when it works on that file.
+3. **Impact before edits.** The plugin's PreToolUse hook sends every
+   Edit/Write call to `chartcode impact-from-diff`. It finds the definitions
+   named in the replaced text and adds a short report to Claude's context,
+   in about 10 ms on the tRPC graph. It stays silent when nothing else
+   depends on the edit.
+
+The same graph stores decisions and error resolutions (`/chartcode:decide`,
+`chartcode reconcile`). Re-running `chartcode init` rebuilds the code
+graph and keeps them.
+
+What the resolver handles:
+
+- Cross-file field access: `user.password_hash` in `auth.py` is a read of `User.password_hash` in `models.py`
+- Keyword-argument writes: `User(password_hash=...)`
+- Named and wildcard imports: `from models import User`, `from ._exceptions import *`
+- Monorepo package imports: `import { TRPCError } from '@trpc/server'`
+- Re-exports one level deep (A imports B, which re-exports from C)
+- TypeScript export specifiers: `export { TRPCError }`
+
+## Quickstart
+
+You need a Rust toolchain ([rustup](https://rustup.rs)).
+
+```bash
+git clone https://github.com/LeoBernazzoli/chartcode
+cd chartcode
+cargo install --path .
+```
+
+Try it on the example project, a few Python files around a `User` model:
+
+```bash
+cd examples/python-auth
+chartcode init
+chartcode impact password_hash
+```
+
+This writes `knowledge.kg` and `.claude/rules/` and prints the report shown
+at the top of this page. To see what the hook adds before Claude edits
+`models.py`, send it a tool call:
+
+```bash
+echo '{"tool_input": {"file_path": "app/models.py", "old_string": "self.password_hash = password_hash"}}' | chartcode impact-from-diff
+```
+
+The response is hook JSON whose `additionalContext` reads:
+
+```text
+⚠️ IMPACT: User.password_hash
+REFERENCES: 4 in 3 files
+PATTERNS:
+  2x reads .User.password_hash — app/auth.py, tests/test_auth.py
+  2x writes .User.password_hash — app/auth.py, app/models.py
+```
+
+`chartcode help` lists every command. The graph lives in `./knowledge.kg`
+unless you set `CHARTCODE_KG`.
+
+### In Claude Code
+
+```text
 /plugin marketplace add LeoBernazzoli/chartcode
 /plugin install chartcode
 /chartcode:start
 ```
 
-**As a standalone CLI:**
+The plugin uses the `chartcode` on your `PATH`, or downloads the binary for
+your platform from the latest GitHub release. `/chartcode:start` runs
+`chartcode init` in your project. From then on, the PreToolUse hook reports
+the impact of each edit.
 
+## Accuracy
+
+`chartcode accuracy-bench` clones open-source repositories at pinned commits
+([`benchmarks/repos.toml`](benchmarks/repos.toml)). For one entity per case,
+it compares the files Chartcode reports as referencing the entity with the
+expected file list in [`benchmarks/cases/`](benchmarks/cases). Scores are
+counted per file.
+
+| Repository | Language | Entity | Expected files | Found | False positives |
+|---|---|---|---:|---:|---:|
+| go-chi/chi | Go | `ChainHandler` | 2 | 2 | 0 |
+| fastapi/fastapi | Python | `Depends` | 123 | 123 | 0 |
+| encode/httpx | Python | `TimeoutException` | 4 | 4 | 0 |
+| BurntSushi/ripgrep | Rust | `SearchMode` | 3 | 3 | 0 |
+| spring-projects/spring-petclinic | Java | `OwnerRepository` | 7 | 7 | 0 |
+| trpc/trpc | TypeScript | `initTRPC` | 173 | 173 | 0 |
+| trpc/trpc | TypeScript | `TRPCError` | 56 | 56 | 0 |
+
+All seven cases currently score precision and recall 1.0. Seven entities
+picked by the author are a small sample, so read this as a regression suite
+rather than a general accuracy figure. CI runs it on every push, and the
+scores are in the log of the `accuracy benchmark` job. To run it locally:
+
+```bash
+chartcode accuracy-bench   # clones into .chartcode/benchmarks/repos
 ```
-cargo install --path .
-cd your-project
-chartcode init
+
+## Tests
+
+```bash
+cargo test
 ```
 
-That's it. The knowledge graph is built, rules are generated, and your AI agent now understands your codebase.
+The suite covers:
 
-## Architecture
+- the tree-sitter extractors for each language;
+- the graph, reference resolution, impact reports and rule generation;
+- end-to-end CLI runs on a temporary project;
+- a check that every `chartcode` command the plugin runs exists.
 
-Built in Rust. Single binary. No dependencies beyond tree-sitter.
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) also runs
+`cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`
+and the accuracy benchmark.
 
-- **Bootstrap**: tree-sitter AST parsing for 7 languages
-- **Import resolution**: tiered system (same-file, import-scoped, transitive, global) inspired by GitNexus
-- **Impact analysis**: ~50ms per query on 30K+ node graphs
-- **Storage**: single `.kg` MessagePack file, no database
-- **Plugin**: 4 hooks (SessionStart, PreToolUse, PostToolUse, Stop) + 4 skills
+## Limitations
+
+- **Static, name-based resolution.** There is no type inference.
+  Calls through traits, interfaces or dynamic dispatch, reflection, macros
+  and generated code can be missed. Rust paths such as `Edge::new()` do not
+  count as uses of `Edge`. If several files define a name and none of them
+  is in scope, no edge is created.
+- **File-level answers.** The graph records which files reference a
+  definition, not on which lines.
+- **Java and C# are only partly covered.** In Java, only type uses become
+  edges, not method calls or field access. In C#, definitions are indexed
+  but no references are linked.
+- **In Rust, Go and TypeScript, a type's own file counts as a use of it**,
+  because the type's name appears in its definition.
+- **Edits during a session.** After each edit, the PostToolUse hook
+  re-parses the file only if it is Rust, and does not re-resolve
+  references. Run `chartcode init` again after larger changes.
+- **Large projects.** The project map lists every file, and Claude loads it
+  in every session.
+- **Small benchmark.** It has seven cases, none in JavaScript or C#.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `src/` | Library and the `chartcode` CLI (`main.rs`) |
+| `plugin/` | Claude Code plugin: hooks, skills and the `kg-extractor` agent |
+| `benchmarks/` | Pinned repositories and expected files for `accuracy-bench` |
+| `examples/` | Sample project used in the quickstart |
+| `tests/` | Integration, CLI and plugin tests |
+
+Optional PyO3 bindings for the graph API live in `src/python.rs`, behind
+the `python` feature. They build against Python 3.7 to 3.13.
 
 ## License
 
-Apache 2.0
+Apache-2.0. See [LICENSE](LICENSE).

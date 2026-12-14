@@ -1,608 +1,323 @@
-use autoclaw::{load_or_create, KnowledgeGraph};
-use std::path::PathBuf;
+//! The `chartcode` command-line tool.
+//!
+//! Every command works on one graph file: `$CHARTCODE_KG`, or
+//! `./knowledge.kg` in the project being analysed. The Claude Code plugin
+//! (`plugin/`) runs `init`, `sync-rules`, `impact-from-diff` and `reindex`
+//! from its skills and hooks.
+
+use chartcode::{KnowledgeGraph, load_or_create};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::exit;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-
-    if args.len() < 2 {
+    let Some(command) = args.get(1) else {
         print_usage();
         return;
-    }
+    };
+    let kg_path = kg_path();
 
-    let kg_path = PathBuf::from(
-        std::env::var("AUTOCLAW_KG").unwrap_or_else(|_| "./knowledge.kg".to_string()),
-    );
-
-    match args[1].as_str() {
+    match command.as_str() {
         "stats" => cmd_stats(&kg_path),
         "topics" => cmd_topics(&kg_path),
         "explore" => {
-            if args.len() < 3 {
-                eprintln!("Usage: chartcode explore <entity_name>");
-                std::process::exit(1);
-            }
-            cmd_explore(&kg_path, &args[2]);
+            let name = required(&args, 2, "chartcode explore <entity_name>");
+            cmd_explore(&kg_path, name);
         }
         "connect" => {
-            if args.len() < 4 {
-                eprintln!("Usage: chartcode connect <entity_a> <entity_b>");
-                std::process::exit(1);
-            }
-            cmd_connect(&kg_path, &args[2], &args[3]);
+            let usage = "chartcode connect <entity_a> <entity_b>";
+            let a = required(&args, 2, usage);
+            let b = required(&args, 3, usage);
+            cmd_connect(&kg_path, a, b);
         }
         "recent" => cmd_recent(&kg_path),
         "export" => cmd_export(&kg_path),
-        "init" => {
-            eprintln!("Chartcode: initializing project...");
-
-            // 1. Bootstrap
-            let config_path = std::path::Path::new("chartcode.toml");
-            let config = autoclaw::config::load_config(config_path);
-            let mut kg = load_kg(&kg_path);
-            let project_path = std::env::current_dir().unwrap_or_else(|_| ".".into());
-            let report = autoclaw::bootstrap::bootstrap(&mut kg, &config, &project_path);
-            autoclaw::save(&kg, kg_path.as_path()).unwrap_or_else(|e| {
-                eprintln!("Failed to save: {}", e);
-                std::process::exit(1);
-            });
-            eprintln!(
-                "  Indexed: {} files, {} entities, {} edges",
-                report.files_indexed,
-                report.code_entities,
-                kg.stats().edge_count
-            );
-
-            // 2. Sync rules
-            let rules_dir = project_path.join(".claude").join("rules");
-            autoclaw::sync_rules::sync_rules(&kg, &rules_dir);
-            let rule_count = std::fs::read_dir(&rules_dir)
-                .map(|d| d.count())
-                .unwrap_or(0);
-            eprintln!("  Generated: {} rule files in .claude/rules/", rule_count);
-
-            // 3. Summary
-            let stats = kg.stats();
-            eprintln!();
-            eprintln!("Chartcode ready:");
-            eprintln!("  {} nodes, {} edges", stats.node_count, stats.edge_count);
-            eprintln!("  {} rule files (path-specific, 96% adherence)", rule_count);
-            eprintln!();
-            // Build fast index for hooks
-            let idx_path = kg_path.with_extension("idx");
-            // Re-run the build-index logic inline
-            {
-                let mut refs: std::collections::HashMap<String, (String, usize, std::collections::HashSet<String>)> =
-                    std::collections::HashMap::new();
-                for node in kg.all_nodes() {
-                    if matches!(node.node_type.as_str(), "Function" | "Method" | "Struct" | "Field" | "Enum" | "Trait" | "Const") {
-                        let name = if node.name.contains('.') {
-                            node.name.split('.').last().unwrap_or(&node.name).to_string()
-                        } else {
-                            node.name.clone()
-                        };
-                        if name.len() >= 3 {
-                            refs.entry(name).or_insert_with(|| (node.node_type.clone(), 0, std::collections::HashSet::new()));
-                        }
-                    }
-                }
-                for node in kg.all_nodes() {
-                    let name = if node.name.contains('.') {
-                        node.name.split('.').last().unwrap_or(&node.name).to_string()
-                    } else {
-                        node.name.clone()
-                    };
-                    let inbound = kg.inbound_reference_count(&node.name);
-                    if inbound > 0 {
-                        if let Some(entry) = refs.get_mut(&name) {
-                            entry.1 = entry.1.max(inbound);
-                        }
-                        let references = kg.references_to(&node.name);
-                        for r in &references {
-                            let file = std::path::Path::new(&r.source_file)
-                                .file_name()
-                                .and_then(|f| f.to_str())
-                                .unwrap_or(&r.source_file);
-                            if let Some(entry) = refs.get_mut(&name) {
-                                entry.2.insert(file.to_string());
-                            }
-                        }
-                    }
-                }
-                let mut lines = Vec::new();
-                for (name, (etype, count, files)) in &refs {
-                    if *count > 0 {
-                        let files_str: String = files.iter().take(10).cloned().collect::<Vec<_>>().join(",");
-                        lines.push(format!("{}|{}|{}|{}", name, etype, count, files_str));
-                    }
-                }
-                lines.sort();
-                std::fs::write(&idx_path, lines.join("\n")).ok();
-                eprintln!("  Built fast index: {} entries", lines.len());
-            }
-
-            eprintln!("Open Claude Code and start working. The knowledge graph is active.");
-        }
+        "init" => cmd_init(&kg_path),
         "sync-rules" => {
             let kg = load_kg(&kg_path);
-            let project_dir = args
-                .iter()
-                .position(|a| a == "--project-dir")
-                .and_then(|i| args.get(i + 1))
-                .map(|s| std::path::PathBuf::from(s))
-                .unwrap_or_else(|| std::env::current_dir().unwrap());
+            let project_dir = flag(&args, "--project-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(current_dir);
             let rules_dir = project_dir.join(".claude").join("rules");
-            autoclaw::sync_rules::sync_rules(&kg, &rules_dir);
+            chartcode::sync_rules::sync_rules(&kg, &rules_dir);
             eprintln!("Rules synced to {}", rules_dir.display());
         }
         "bootstrap" => {
-            let config_path = args
-                .iter()
-                .position(|a| a == "--config")
-                .and_then(|i| args.get(i + 1))
-                .map(|s| s.as_str())
-                .unwrap_or("chartcode.toml");
-
-            let config = autoclaw::config::load_config(std::path::Path::new(config_path));
+            let config_path = flag(&args, "--config").unwrap_or("chartcode.toml");
+            let config = chartcode::config::load_config(Path::new(config_path));
             let mut kg = load_kg(&kg_path);
-
-            let project_path = std::env::current_dir().unwrap_or_else(|_| ".".into());
-            let report = autoclaw::bootstrap::bootstrap(&mut kg, &config, &project_path);
-
-            autoclaw::save(&kg, kg_path.as_path()).unwrap_or_else(|e| {
-                eprintln!("Failed to save: {}", e);
-                std::process::exit(1);
-            });
+            let report = chartcode::bootstrap::bootstrap(&mut kg, &config, &current_dir());
+            save_kg(&kg, &kg_path);
 
             println!("Bootstrap complete:");
             println!("  Files indexed: {}", report.files_indexed);
             println!("  Code entities: {}", report.code_entities);
             println!("  Conversations found: {}", report.conversations_found);
             println!("  Document chunks: {}", report.document_chunks.len());
-
-            if !report.conversation_texts.is_empty() {
-                println!(
-                    "\n{} conversations ready for Haiku semantic extraction.",
-                    report.conversation_texts.len()
-                );
-                println!("Run /chartcode:start to complete extraction with LLM.");
-            }
         }
         "accuracy-bench" => {
-            let bench_dir = args
-                .iter()
-                .position(|a| a == "--bench-dir")
-                .and_then(|i| args.get(i + 1))
+            let bench_dir = flag(&args, "--bench-dir").unwrap_or("benchmarks");
+            let cache_dir = flag(&args, "--cache-dir")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("benchmarks"));
-            let cache_dir = args
-                .iter()
-                .position(|a| a == "--cache-dir")
-                .and_then(|i| args.get(i + 1))
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    PathBuf::from(".chartcode")
-                        .join("benchmarks")
-                        .join("repos")
-                });
-            let case_filter = args
-                .iter()
-                .position(|a| a == "--case")
-                .and_then(|i| args.get(i + 1))
-                .map(|s| s.as_str());
-
-            let result = autoclaw::accuracy::run_benchmark_suite(
-                bench_dir.as_path(),
-                cache_dir.as_path(),
-                case_filter,
+                .unwrap_or_else(|| PathBuf::from(".chartcode/benchmarks/repos"));
+            let result = chartcode::accuracy::run_benchmark_suite(
+                Path::new(bench_dir),
+                &cache_dir,
+                flag(&args, "--case"),
             )
             .unwrap_or_else(|e| {
                 eprintln!("Accuracy benchmark failed: {}", e);
-                std::process::exit(1);
+                exit(1);
             });
-
-            println!("{}", autoclaw::accuracy::format_benchmark_report(&result));
+            println!("{}", chartcode::accuracy::format_benchmark_report(&result));
         }
         "impact" => {
-            if args.len() < 3 {
-                eprintln!("Usage: chartcode impact <entity_name> [--depth N]");
-                std::process::exit(1);
-            }
-            let entity_name = &args[2];
-            let depth: usize = args
-                .iter()
-                .position(|a| a == "--depth")
-                .and_then(|i| args.get(i + 1))
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1);
+            let entity_name = required(&args, 2, "chartcode impact <entity_name> [--depth N]");
+            let depth = flag_or(&args, "--depth", 1);
             let kg = load_kg(&kg_path);
-            let report = autoclaw::impact::impact_analysis(&kg, entity_name, depth);
-            print!("{}", report);
+            print!(
+                "{}",
+                chartcode::impact::impact_analysis(&kg, entity_name, depth)
+            );
         }
         "build-index" => {
             let kg = load_kg(&kg_path);
             let idx_path = kg_path.with_extension("idx");
-            let mut lines = Vec::new();
-
-            // Build: entity_name → (type, ref_count, files)
-            let mut refs: std::collections::HashMap<String, (String, usize, std::collections::HashSet<String>)> =
-                std::collections::HashMap::new();
-
-            for node in kg.all_nodes() {
-                if matches!(node.node_type.as_str(), "Function" | "Method" | "Struct" | "Field" | "Enum" | "Trait" | "Const") {
-                    let name = if node.name.contains('.') {
-                        node.name.split('.').last().unwrap_or(&node.name).to_string()
-                    } else {
-                        node.name.clone()
-                    };
-                    if name.len() >= 3 {
-                        refs.entry(name).or_insert_with(|| (node.node_type.clone(), 0, std::collections::HashSet::new()));
-                    }
-                }
-            }
-
-            for edge in &kg.stats().edge_types {
-                // We need to iterate edges directly
-            }
-            // Iterate edges via neighbors for each entity
-            for node in kg.all_nodes() {
-                let name = if node.name.contains('.') {
-                    node.name.split('.').last().unwrap_or(&node.name).to_string()
-                } else {
-                    node.name.clone()
-                };
-                let inbound = kg.inbound_reference_count(&node.name);
-                if inbound > 0 {
-                    if let Some(entry) = refs.get_mut(&name) {
-                        entry.1 = entry.1.max(inbound);
-                    }
-                    // Get referring files
-                    let references = kg.references_to(&node.name);
-                    for r in &references {
-                        let file = std::path::Path::new(&r.source_file)
-                            .file_name()
-                            .and_then(|f| f.to_str())
-                            .unwrap_or(&r.source_file);
-                        if let Some(entry) = refs.get_mut(&name) {
-                            entry.2.insert(file.to_string());
-                        }
-                    }
-                }
-            }
-
-            for (name, (etype, count, files)) in &refs {
-                if *count > 0 {
-                    let files_str: String = files.iter().take(10).cloned().collect::<Vec<_>>().join(",");
-                    lines.push(format!("{}|{}|{}|{}", name, etype, count, files_str));
-                }
-            }
-            lines.sort();
-            std::fs::write(&idx_path, lines.join("\n")).unwrap_or_else(|e| {
+            let index = chartcode::quick_index::build(&kg);
+            std::fs::write(&idx_path, &index).unwrap_or_else(|e| {
                 eprintln!("Failed to write index: {}", e);
-                std::process::exit(1);
+                exit(1);
             });
-            eprintln!("Index built: {} entries → {}", lines.len(), idx_path.display());
+            eprintln!(
+                "Index built: {} entries → {}",
+                index.lines().count(),
+                idx_path.display()
+            );
         }
-        "quick-impact" => {
-            // Fast impact analysis using .idx file (no KG load)
-            let idx_path = kg_path.with_extension("idx");
-            let tool_input = if args.len() >= 3 {
-                args[2].clone()
-            } else {
-                let mut input = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)
-                    .unwrap_or_default();
-                input
-            };
-
-            let v: serde_json::Value = match serde_json::from_str(&tool_input) {
-                Ok(v) => v,
-                Err(_) => std::process::exit(0),
-            };
-
-            let input = if v.get("tool_input").is_some() {
-                v.get("tool_input").unwrap().clone()
-            } else {
-                v.clone()
-            };
-
-            let old_string = input.get("old_string").and_then(|s| s.as_str()).unwrap_or("");
-            if old_string.is_empty() {
-                std::process::exit(0);
-            }
-
-            // Read index file
-            let idx_content = match std::fs::read_to_string(&idx_path) {
-                Ok(c) => c,
-                Err(_) => {
-                    eprintln!("No index file. Run: chartcode build-index");
-                    std::process::exit(0);
-                }
-            };
-
-            // Find entities mentioned in old_string
-            let mut hits = Vec::new();
-            for line in idx_content.lines() {
-                let parts: Vec<&str> = line.splitn(4, '|').collect();
-                if parts.len() >= 4 {
-                    let name = parts[0];
-                    if name.len() >= 3 && old_string.contains(name) {
-                        hits.push((name.to_string(), parts[1].to_string(), parts[2].to_string(), parts[3].to_string()));
-                    }
-                }
-            }
-
-            if hits.is_empty() {
-                std::process::exit(0);
-            }
-
-            // Build report
-            let mut report = String::new();
-            for (name, etype, count, files) in &hits {
-                report.push_str(&format!("⚠️ {}: {} refs in {}\n", name, count, files));
-            }
-
-            // Output as hookSpecificOutput JSON
-            let output = serde_json::json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow",
-                    "additionalContext": report
-                }
-            });
-            print!("{}", output);
-        }
+        "quick-impact" => cmd_quick_impact(&kg_path, &arg_or_stdin(&args, 2)),
         "impact-from-diff" => {
-            // V2: reads tool input from stdin (for hook compatibility) or args
-            let tool_input = if args.len() >= 3 {
-                args[2].clone()
-            } else {
-                let mut input = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)
-                    .unwrap_or_default();
-                input
-            };
+            let hook_payload = arg_or_stdin(&args, 2);
             let kg = load_kg(&kg_path);
-            // V2: output additionalContext JSON
-            let output = autoclaw::impact::impact_from_diff_v2(&kg, &tool_input);
-            if !output.is_empty() {
-                print!("{}", output);
-            }
+            print!("{}", chartcode::impact::impact_for_edit(&kg, &hook_payload));
         }
         "reindex" => {
-            if args.len() < 3 {
-                eprintln!("Usage: chartcode reindex <file_path>");
-                std::process::exit(1);
-            }
-            let file_path = &args[2];
+            let file_path = required(&args, 2, "chartcode reindex <file_path>");
             let code = std::fs::read_to_string(file_path).unwrap_or_else(|e| {
                 eprintln!("Cannot read {}: {}", file_path, e);
-                std::process::exit(1);
+                exit(1);
             });
             let mut kg = load_kg(&kg_path);
             kg.reindex_file(file_path, &code);
-            autoclaw::save(&kg, kg_path.as_path()).unwrap_or_else(|e| {
-                eprintln!("Failed to save: {}", e);
-                std::process::exit(1);
-            });
+            save_kg(&kg, &kg_path);
             eprintln!("Reindexed: {}", file_path);
         }
         "reconcile" => {
             let mut input_json = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input_json)
-                .expect("Failed to read stdin");
-
-            let input: autoclaw::reconcile::ReconcileInput =
-                serde_json::from_str(&input_json).unwrap_or_else(|e| {
+            if let Err(e) = std::io::stdin().read_to_string(&mut input_json) {
+                eprintln!("Failed to read stdin: {}", e);
+                exit(1);
+            }
+            let input: chartcode::reconcile::ReconcileInput = serde_json::from_str(&input_json)
+                .unwrap_or_else(|e| {
                     eprintln!("Invalid JSON input: {}", e);
-                    std::process::exit(1);
+                    exit(1);
                 });
 
             let mut kg = load_kg(&kg_path);
-            let mut report = autoclaw::reconcile::reconcile(&mut kg, &input);
+            let mut report = chartcode::reconcile::reconcile(&mut kg, &input);
+            report.gc_removed = chartcode::reconcile::garbage_collect(&mut kg, 0.05, unix_now());
+            save_kg(&kg, &kg_path);
 
-            // Run GC after reconciliation
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-            report.gc_removed = autoclaw::reconcile::garbage_collect(&mut kg, 0.05, now);
-
-            autoclaw::save(&kg, kg_path.as_path()).unwrap_or_else(|e| {
-                eprintln!("Failed to save: {}", e);
-                std::process::exit(1);
-            });
-
-            println!("{}", serde_json::to_string(&report).unwrap());
+            println!(
+                "{}",
+                serde_json::to_string(&report).expect("report serializes")
+            );
         }
         "tick" => {
-            if args.len() < 3 {
-                eprintln!("Usage: chartcode tick <transcript_path> [--snapshot-every N] [--threshold N] [--window N]");
-                std::process::exit(1);
-            }
-            let transcript = &args[2];
-            let snapshot_every: u64 = args
-                .iter()
-                .position(|a| a == "--snapshot-every")
-                .and_then(|i| args.get(i + 1))
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(20);
-            let threshold: u64 = args
-                .iter()
-                .position(|a| a == "--threshold")
-                .and_then(|i| args.get(i + 1))
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(85);
-            let window: u64 = args
-                .iter()
-                .position(|a| a == "--window")
-                .and_then(|i| args.get(i + 1))
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(200000);
-
-            let transcript_path = std::path::Path::new(transcript);
-            let counter_file = transcript_path.with_extension("tick");
-            let result = autoclaw::tick::tick(
+            let transcript = required(
+                &args,
+                2,
+                "chartcode tick <transcript_path> [--snapshot-every N] [--threshold N] [--window N]",
+            );
+            let transcript_path = Path::new(transcript);
+            let result = chartcode::tick::tick(
                 transcript_path,
-                &counter_file,
-                snapshot_every,
-                threshold,
-                window,
+                &transcript_path.with_extension("tick"),
+                flag_or(&args, "--snapshot-every", 20),
+                flag_or(&args, "--threshold", 85),
+                flag_or(&args, "--window", 200_000),
             );
 
+            // Exit code 1 tells the caller that context is nearly full.
             match result.action {
-                autoclaw::tick::TickAction::None => {
-                    // Silent — no action needed
-                    std::process::exit(0);
-                }
-                autoclaw::tick::TickAction::Snapshot => {
-                    // Run heuristic snapshot on recent transcript entries
-                    // For now, just signal success — snapshot integration comes later
+                chartcode::tick::TickAction::None => {}
+                chartcode::tick::TickAction::Snapshot => {
                     eprintln!("tick: snapshot triggered (counter reset)");
-                    std::process::exit(0);
                 }
-                autoclaw::tick::TickAction::Extract => {
-                    // Signal extraction needed — exit 1 triggers extract-and-compact.sh
-                    eprintln!("tick: extraction triggered ({}% context used)", result.used_pct);
-                    std::process::exit(1);
+                chartcode::tick::TickAction::Extract => {
+                    eprintln!(
+                        "tick: extraction triggered ({}% context used)",
+                        result.used_pct
+                    );
+                    exit(1);
                 }
             }
         }
         "monitor" => {
-            if args.len() < 3 {
-                eprintln!("Usage: chartcode monitor <transcript_path> [--threshold N] [--window N]");
-                std::process::exit(1);
-            }
-            let transcript = &args[2];
-            let threshold: u64 = args
-                .iter()
-                .position(|a| a == "--threshold")
-                .and_then(|i| args.get(i + 1))
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(85);
-            let window: u64 = args
-                .iter()
-                .position(|a| a == "--window")
-                .and_then(|i| args.get(i + 1))
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(200000);
-
-            match autoclaw::monitor::check_context_usage(
-                std::path::Path::new(transcript),
-                threshold,
-                window,
+            let transcript = required(
+                &args,
+                2,
+                "chartcode monitor <transcript_path> [--threshold N] [--window N]",
+            );
+            match chartcode::monitor::check_context_usage(
+                Path::new(transcript),
+                flag_or(&args, "--threshold", 85),
+                flag_or(&args, "--window", 200_000),
             ) {
                 Ok(result) => {
                     println!(
                         r#"{{"used_pct":{},"used_tokens":{},"window_size":{},"should_extract":{}}}"#,
-                        result.used_pct, result.used_tokens, result.window_size, result.should_extract
+                        result.used_pct,
+                        result.used_tokens,
+                        result.window_size,
+                        result.should_extract
                     );
                     if result.should_extract {
-                        std::process::exit(1);
+                        exit(1);
                     }
                 }
-                Err(e) => {
-                    eprintln!("Monitor error: {}", e);
-                    std::process::exit(0); // Don't block on error
-                }
+                // Never block the caller because of a monitoring error.
+                Err(e) => eprintln!("Monitor error: {}", e),
             }
         }
         "file-context" => {
-            if args.len() < 3 {
-                eprintln!("Usage: chartcode file-context <file_path> [--budget N]");
-                std::process::exit(1);
-            }
-            let file_path = &args[2];
-            let budget: usize = args
-                .iter()
-                .position(|a| a == "--budget")
-                .and_then(|i| args.get(i + 1))
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(300);
+            let file_path = required(&args, 2, "chartcode file-context <file_path> [--budget N]");
             let kg = load_kg(&kg_path);
-            let output = autoclaw::file_context::file_context(&kg, file_path, budget);
-            if !output.is_empty() {
-                print!("{}", output);
-            }
+            let budget = flag_or(&args, "--budget", 300);
+            print!(
+                "{}",
+                chartcode::file_context::file_context(&kg, file_path, budget)
+            );
         }
         "relevant" => {
-            if args.len() < 3 {
-                eprintln!("Usage: chartcode relevant <query> [--budget N]");
-                std::process::exit(1);
-            }
-            let query = &args[2];
-            let budget: usize = args
-                .iter()
-                .position(|a| a == "--budget")
-                .and_then(|i| args.get(i + 1))
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(500);
+            let query = required(&args, 2, "chartcode relevant <query> [--budget N]");
             let kg = load_kg(&kg_path);
-            let output = autoclaw::relevant::find_relevant(&kg, query, budget);
-            if output.is_empty() {
-                // No relevant context — silent (hook should not inject noise)
-            } else {
-                print!("{}", output);
-            }
+            let budget = flag_or(&args, "--budget", 500);
+            print!("{}", chartcode::relevant::find_relevant(&kg, query, budget));
         }
         "context" => {
-            let budget: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2000);
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            let budget = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2000);
             let kg = load_kg(&kg_path);
-            let output = autoclaw::context::generate_context(&kg, budget, now);
-            print!("{}", output);
+            print!(
+                "{}",
+                chartcode::context::generate_context(&kg, budget, unix_now())
+            );
         }
         "--help" | "-h" | "help" => print_usage(),
-        cmd => {
-            eprintln!("Unknown command: {}", cmd);
+        unknown => {
+            eprintln!("Unknown command: {}", unknown);
             print_usage();
-            std::process::exit(1);
+            exit(1);
         }
     }
 }
 
 fn print_usage() {
     println!(
-        r#"chartcode - Knowledge graph for your codebase engine for AI agents
+        r#"chartcode - a code knowledge graph and impact analysis for AI coding agents
 
 Usage: chartcode <command> [args]
 
-Navigation:
-  stats                          Show graph statistics
-  topics                         Show main knowledge topics
-  explore <name>                 Explore an entity and its connections
-  connect <a> <b>                Find path between two entities
-  recent                         Show recently added entities
-  export                         Export graph as JSON
-
-Context (used by Claude Code hooks):
-  context [budget]               Generate ranked context for re-injection
-  relevant <query> [--budget N]  Find facts relevant to a text query
-  file-context <path> [--budget] Get KG knowledge about a specific file
+Setup:
+  init                           Index the project, write .claude/rules/ and the fast index
+  sync-rules [--project-dir P]   Regenerate .claude/rules/ from the graph
+  bootstrap [--config path]      Index the project without generating rules
+  reindex <file_path>            Re-parse a single file with tree-sitter
 
 Impact analysis:
   impact <entity> [--depth N]    Show all references + breaking changes
-  impact-from-diff <json>        Impact analysis from an Edit/Write diff
-  accuracy-bench [opts]          Run accuracy benchmarks on pinned repos
+  impact-from-diff [json]        PreToolUse hook: impact of an Edit/Write call (stdin)
+  build-index                    Write the fast index used by quick-impact
+  quick-impact [json]            Like impact-from-diff, from the index only
+  accuracy-bench [opts]          Run the accuracy benchmarks on pinned repos
 
-Ingestion:
-  bootstrap [--config path]      Full project indexing (code + conversations)
-  reindex <file_path>            Re-parse a single file with tree-sitter
-  reconcile                      Merge extraction JSON from stdin into KG
-  snapshot <transcript> [opts]   Heuristic extraction from transcript
+Navigation:
+  stats                          Show graph statistics
+  topics                         Show entity names grouped by type
+  explore <name>                 Explore an entity and its connections
+  connect <a> <b>                Find a path between two entities
+  recent                         Show recently added entities
+  export                         Export the graph as JSON
 
-Monitoring:
-  monitor <transcript> [opts]    Check context usage against threshold
-  tick <transcript> [opts]       Combined monitor + periodic snapshot
+Project memory (decisions and facts):
+  reconcile                      Merge extracted facts (JSON on stdin) into the graph
+  context [budget]               Ranked summary of the graph for re-injection
+  relevant <query> [--budget N]  Facts relevant to a text query
+  file-context <path> [--budget] What the graph knows about one file
+  monitor <transcript> [opts]    Check context usage of a Claude Code transcript
+  tick <transcript> [opts]       monitor + a periodic snapshot counter
 
 Environment:
-  AUTOCLAW_KG                    Path to .kg file (default: ./knowledge.kg)"#
+  CHARTCODE_KG                   Graph file (default: ./knowledge.kg)"#
     );
 }
 
-fn cmd_stats(path: &PathBuf) {
+fn cmd_init(kg_path: &Path) {
+    eprintln!("Chartcode: initializing project...");
+
+    let project_path = current_dir();
+    let mut kg = load_kg(kg_path);
+    let (files, entities) = chartcode::bootstrap::bootstrap_code_at(&mut kg, &project_path);
+    save_kg(&kg, kg_path);
+    eprintln!(
+        "  Indexed: {} files, {} entities, {} edges",
+        files,
+        entities,
+        kg.stats().edge_count
+    );
+
+    let rules_dir = project_path.join(".claude").join("rules");
+    chartcode::sync_rules::sync_rules(&kg, &rules_dir);
+    let rule_count = std::fs::read_dir(&rules_dir)
+        .map(|d| d.count())
+        .unwrap_or(0);
+    eprintln!("  Generated: {} rule files in .claude/rules/", rule_count);
+
+    let stats = kg.stats();
+    eprintln!();
+    eprintln!("Chartcode ready:");
+    eprintln!("  {} nodes, {} edges", stats.node_count, stats.edge_count);
+    eprintln!("  {} path-specific rule files", rule_count);
+    eprintln!();
+
+    let index = chartcode::quick_index::build(&kg);
+    // The index only speeds up `quick-impact`; failing to write it is not fatal.
+    std::fs::write(kg_path.with_extension("idx"), &index).ok();
+    eprintln!("  Built fast index: {} entries", index.lines().count());
+
+    eprintln!("Open Claude Code and start working. The knowledge graph is active.");
+}
+
+/// `quick-impact`: impact check from the prebuilt index, without loading the graph.
+fn cmd_quick_impact(kg_path: &Path, tool_input: &str) {
+    let Some(edit) = chartcode::hook::EditInput::parse(tool_input) else {
+        return;
+    };
+    if edit.old_string.is_empty() {
+        return;
+    }
+    let Ok(index) = std::fs::read_to_string(kg_path.with_extension("idx")) else {
+        eprintln!("No index file. Run: chartcode build-index");
+        return;
+    };
+    let report = chartcode::quick_index::lookup(&index, &edit.old_string);
+    if !report.is_empty() {
+        print!("{}", chartcode::hook::pre_tool_use_context(&report));
+    }
+}
+
+fn cmd_stats(path: &Path) {
     let kg = load_kg(path);
     let stats = kg.stats();
     println!("Knowledge Graph: {}", path.display());
@@ -624,11 +339,11 @@ fn cmd_stats(path: &PathBuf) {
     }
 }
 
-fn cmd_topics(path: &PathBuf) {
+fn cmd_topics(path: &Path) {
     let kg = load_kg(path);
     let topics = kg.topics();
     if topics.is_empty() {
-        println!("No topics yet. Feed some documents first.");
+        println!("No topics yet. Run `chartcode init` first.");
         return;
     }
     for (type_name, entities) in &topics {
@@ -642,52 +357,49 @@ fn cmd_topics(path: &PathBuf) {
     }
 }
 
-fn cmd_explore(path: &PathBuf, name: &str) {
+fn cmd_explore(path: &Path, name: &str) {
     let kg = load_kg(path);
-    match kg.explore(name) {
-        Some(result) => {
-            println!("{} ({})", result.entity.name, result.entity.node_type);
-            println!("  {}", result.entity.definition);
-            if !result.entity.aliases.is_empty() {
-                println!("  Aliases: {}", result.entity.aliases.join(", "));
-            }
-            println!();
-            if result.relations.is_empty() {
-                println!("  No connections.");
-            } else {
-                println!("  Connections:");
-                for rel in &result.relations {
-                    let dir = match rel.direction {
-                        autoclaw::graph::Direction::Outgoing => "->",
-                        autoclaw::graph::Direction::Incoming => "<-",
-                    };
-                    println!(
-                        "    {} [{}] {} (confidence: {:.2})",
-                        dir, rel.relation_type, rel.node.name, rel.confidence
-                    );
-                }
-            }
-            if !result.evidence.is_empty() {
-                println!();
-                println!("  Evidence:");
-                for ev in &result.evidence {
-                    println!(
-                        "    - {} (p.{}): \"{}\"",
-                        ev.document,
-                        ev.page.map(|p| p.to_string()).unwrap_or_default(),
-                        truncate(&ev.text_snippet, 80)
-                    );
-                }
-            }
+    let Some(result) = kg.explore(name) else {
+        eprintln!("Entity '{}' not found.", name);
+        exit(1);
+    };
+
+    println!("{} ({})", result.entity.name, result.entity.node_type);
+    println!("  {}", result.entity.definition);
+    if !result.entity.aliases.is_empty() {
+        println!("  Aliases: {}", result.entity.aliases.join(", "));
+    }
+    println!();
+    if result.relations.is_empty() {
+        println!("  No connections.");
+    } else {
+        println!("  Connections:");
+        for rel in &result.relations {
+            let dir = match rel.direction {
+                chartcode::graph::Direction::Outgoing => "->",
+                chartcode::graph::Direction::Incoming => "<-",
+            };
+            println!(
+                "    {} [{}] {} (confidence: {:.2})",
+                dir, rel.relation_type, rel.node.name, rel.confidence
+            );
         }
-        None => {
-            eprintln!("Entity '{}' not found.", name);
-            std::process::exit(1);
+    }
+    if !result.evidence.is_empty() {
+        println!();
+        println!("  Evidence:");
+        for ev in &result.evidence {
+            println!(
+                "    - {} (p.{}): \"{}\"",
+                ev.document,
+                ev.page.map(|p| p.to_string()).unwrap_or_default(),
+                truncate(&ev.text_snippet, 80)
+            );
         }
     }
 }
 
-fn cmd_connect(path: &PathBuf, a: &str, b: &str) {
+fn cmd_connect(path: &Path, a: &str, b: &str) {
     let kg = load_kg(path);
     let result = kg.path(a, b);
     if !result.found {
@@ -697,14 +409,14 @@ fn cmd_connect(path: &PathBuf, a: &str, b: &str) {
     println!("Path ({} hops):", result.length);
     for (i, node) in result.nodes.iter().enumerate() {
         print!("  {}", node.name);
-        if i < result.edges.len() {
-            print!(" --[{}]--> ", result.edges[i].relation_type);
+        if let Some(edge) = result.edges.get(i) {
+            print!(" --[{}]--> ", edge.relation_type);
         }
     }
     println!();
 }
 
-fn cmd_recent(path: &PathBuf) {
+fn cmd_recent(path: &Path) {
     let kg = load_kg(path);
     let recent = kg.recent(10);
     if recent.is_empty() {
@@ -713,35 +425,130 @@ fn cmd_recent(path: &PathBuf) {
     }
     println!("Recent entities:");
     for node in recent {
-        println!("  {} ({}) - {}", node.name, node.node_type, truncate(&node.definition, 60));
+        println!(
+            "  {} ({}) - {}",
+            node.name,
+            node.node_type,
+            truncate(&node.definition, 60)
+        );
     }
 }
 
-fn cmd_export(path: &PathBuf) {
+fn cmd_export(path: &Path) {
     let kg = load_kg(path);
     match serde_json::to_string_pretty(&kg) {
         Ok(json) => println!("{}", json),
         Err(e) => {
             eprintln!("Export failed: {}", e);
-            std::process::exit(1);
+            exit(1);
         }
     }
 }
 
-fn load_kg(path: &PathBuf) -> KnowledgeGraph {
-    match load_or_create(path.as_path()) {
-        Ok(kg) => kg,
-        Err(e) => {
-            eprintln!("Failed to load {}: {}", path.display(), e);
-            std::process::exit(1);
-        }
+// ── Helpers ─────────────────────────────────────────────────────
+
+/// Graph file: `$CHARTCODE_KG`, then the legacy `$AUTOCLAW_KG`, then
+/// `./knowledge.kg`.
+fn kg_path() -> PathBuf {
+    std::env::var_os("CHARTCODE_KG")
+        .or_else(|| std::env::var_os("AUTOCLAW_KG"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("./knowledge.kg"))
+}
+
+fn current_dir() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// Positional argument `index`; prints `usage` and exits when it is missing.
+fn required<'a>(args: &'a [String], index: usize, usage: &str) -> &'a str {
+    args.get(index).map(String::as_str).unwrap_or_else(|| {
+        eprintln!("Usage: {}", usage);
+        exit(1);
+    })
+}
+
+/// The value after `--name`, if present.
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let position = args.iter().position(|a| a == name)?;
+    args.get(position + 1).map(String::as_str)
+}
+
+/// The parsed value after `--name`, or `default` when missing or invalid.
+fn flag_or<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
+    flag(args, name)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Positional argument `index` if given, otherwise all of stdin (hook payloads).
+fn arg_or_stdin(args: &[String], index: usize) -> String {
+    if let Some(arg) = args.get(index) {
+        return arg.clone();
+    }
+    let mut input = String::new();
+    // An unreadable stdin is treated like an empty payload.
+    std::io::stdin().read_to_string(&mut input).ok();
+    input
+}
+
+fn load_kg(path: &Path) -> KnowledgeGraph {
+    load_or_create(path).unwrap_or_else(|e| {
+        eprintln!("Failed to load {}: {}", path.display(), e);
+        exit(1);
+    })
+}
+
+fn save_kg(kg: &KnowledgeGraph, path: &Path) {
+    if let Err(e) = chartcode::save(kg, path) {
+        eprintln!("Failed to save: {}", e);
+        exit(1);
     }
 }
 
+/// First `max` characters of `s`, with `...` appended when it was cut.
 fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max.min(s.len())])
+    match s.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}...", &s[..cut]),
+        None => s.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn flags_are_read_after_their_name() {
+        let args = args(&["chartcode", "impact", "Node", "--depth", "3"]);
+        assert_eq!(flag(&args, "--depth"), Some("3"));
+        assert_eq!(flag_or(&args, "--depth", 1), 3);
+        assert_eq!(flag_or(&args, "--budget", 500), 500);
+    }
+
+    #[test]
+    fn invalid_or_dangling_flags_fall_back_to_the_default() {
+        assert_eq!(flag_or(&args(&["x", "--depth", "deep"]), "--depth", 1), 1);
+        assert_eq!(flag(&args(&["x", "--depth"]), "--depth"), None);
+    }
+
+    #[test]
+    fn truncate_counts_characters_not_bytes() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("abcdef", 3), "abc...");
+        assert_eq!(truncate("perché sì", 5), "perch...");
+        // "perché" is 7 bytes: cutting at byte 6 would split the "é" and panic.
+        assert_eq!(truncate("perché", 6), "perché");
     }
 }

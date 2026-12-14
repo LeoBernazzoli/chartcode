@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "chartcode",
-      "source": "./autoclaw-plugin",
+      "source": "./plugin",
       "description": "Knowledge graph for your codebase \u2014 gives AI coding agents structural awareness of every function, class, field, and their dependencies. Prevents breaking code across files.",
       "version": "0.4.1"
     }

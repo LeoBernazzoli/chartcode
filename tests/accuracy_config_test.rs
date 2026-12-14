@@ -1,4 +1,4 @@
-use autoclaw::accuracy::load_benchmark_suite;
+use chartcode::accuracy::load_benchmark_suite;
 
 #[test]
 fn accuracy_config_loads_repositories_and_cases() {

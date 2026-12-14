@@ -1,23 +1,25 @@
-use crate::treesitter::{CodeReference, RefType};
+//! Compact impact reports: references grouped by how they use an entity.
 
-#[derive(Debug, Clone)]
+use crate::treesitter::{CodeReference, RefType};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Most files listed in full for one pattern; longer lists are shortened.
+const MAX_LISTED_FILES: usize = 5;
+
+/// References that use an entity the same way, e.g. `reads .confidence`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReferencePattern {
     pub pattern: String,
+    /// Number of references.
     pub count: usize,
-    pub example_files: Vec<String>,
-    pub total_files: usize,
+    /// Distinct files the references come from, sorted.
+    pub files: Vec<String>,
 }
 
-/// Group references by type and produce compact patterns.
-/// 10K references → 3-5 pattern lines.
+/// Group references by kind of use and target, most frequent first, so
+/// that thousands of references fit in a few lines.
 pub fn group_by_pattern(refs: &[CodeReference]) -> Vec<ReferencePattern> {
-    if refs.is_empty() {
-        return Vec::new();
-    }
-
-    let mut groups: std::collections::HashMap<String, Vec<&CodeReference>> =
-        std::collections::HashMap::new();
-
+    let mut groups: BTreeMap<String, (usize, BTreeSet<&str>)> = BTreeMap::new();
     for r in refs {
         let key = match r.ref_type {
             RefType::Calls => format!("calls {}", r.target_name),
@@ -26,70 +28,55 @@ pub fn group_by_pattern(refs: &[CodeReference]) -> Vec<ReferencePattern> {
             RefType::WritesField => format!("writes .{}", r.target_name),
             RefType::UsesType => format!("uses type {}", r.target_name),
         };
-        groups.entry(key).or_default().push(r);
+        let (count, files) = groups.entry(key).or_default();
+        *count += 1;
+        files.insert(&r.source_file);
     }
 
     let mut patterns: Vec<ReferencePattern> = groups
         .into_iter()
-        .map(|(pattern, refs)| {
-            let mut files: Vec<String> = refs
-                .iter()
-                .map(|r| {
-                    std::path::Path::new(&r.source_file)
-                        .file_name()
-                        .and_then(|f| f.to_str())
-                        .unwrap_or(&r.source_file)
-                        .to_string()
-                })
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
-            files.sort();
-            let total_files = files.len();
-            let example_files: Vec<String> = files.into_iter().take(5).collect();
-
-            ReferencePattern {
-                pattern,
-                count: refs.len(),
-                example_files,
-                total_files,
-            }
+        .map(|(pattern, (count, files))| ReferencePattern {
+            pattern,
+            count,
+            files: files.into_iter().map(String::from).collect(),
         })
         .collect();
-
-    // Sort by count descending
-    patterns.sort_by(|a, b| b.count.cmp(&a.count));
+    // Stable sort: equal counts keep the alphabetical order of the map.
+    patterns.sort_by_key(|p| std::cmp::Reverse(p.count));
     patterns
 }
 
-/// Format patterns into a compact impact report.
-pub fn format_impact_report(entity: &str, patterns: &[ReferencePattern]) -> String {
+/// Format the report the PreToolUse hook shows before an edit:
+///
+/// ```text
+/// ⚠️ IMPACT: chunk_text
+/// REFERENCES: 3 in 2 files
+/// PATTERNS:
+///   3x calls chunk_text — src/a.rs, src/b.rs
+/// ```
+///
+/// Returns an empty string when there are no references.
+pub fn format_impact_report(entity: &str, refs: &[CodeReference]) -> String {
+    let patterns = group_by_pattern(refs);
     if patterns.is_empty() {
         return String::new();
     }
 
-    let total_refs: usize = patterns.iter().map(|p| p.count).sum();
-    let total_files: usize = patterns.iter().map(|p| p.total_files).sum();
-
+    let files: BTreeSet<&str> = refs.iter().map(|r| r.source_file.as_str()).collect();
     let mut output = format!(
-        "⚠️ IMPACT: {}\nREFERENCES: {} in {} files\n",
-        entity, total_refs, total_files
+        "⚠️ IMPACT: {}\nREFERENCES: {} in {} files\nPATTERNS:\n",
+        entity,
+        refs.len(),
+        files.len()
     );
-
-    output.push_str("PATTERNS:\n");
-    for p in patterns {
-        let files_str = if p.total_files <= 5 {
-            p.example_files.join(", ")
+    for p in &patterns {
+        let listed = if p.files.len() <= MAX_LISTED_FILES {
+            p.files.join(", ")
         } else {
-            format!(
-                "{} +{}",
-                p.example_files[..3].join(", "),
-                p.total_files - 3
-            )
+            format!("{} +{}", p.files[..3].join(", "), p.files.len() - 3)
         };
-        output.push_str(&format!("  {}x {} — {}\n", p.count, p.pattern, files_str));
+        output.push_str(&format!("  {}x {} — {}\n", p.count, p.pattern, listed));
     }
-
     output
 }
 
@@ -114,9 +101,14 @@ mod tests {
             make_ref("c.rs", "chunk_text", RefType::Calls),
         ];
         let patterns = group_by_pattern(&refs);
-        assert_eq!(patterns.len(), 1);
-        assert_eq!(patterns[0].count, 3);
-        assert!(patterns[0].pattern.contains("calls chunk_text"));
+        assert_eq!(
+            patterns,
+            [ReferencePattern {
+                pattern: "calls chunk_text".into(),
+                count: 3,
+                files: vec!["a.rs".into(), "b.rs".into(), "c.rs".into()],
+            }]
+        );
     }
 
     #[test]
@@ -127,42 +119,36 @@ mod tests {
             make_ref("c.rs", "confidence", RefType::WritesField),
         ];
         let patterns = group_by_pattern(&refs);
-        assert_eq!(patterns.len(), 2);
-        assert!(patterns.iter().any(|p| p.pattern.contains("reads") && p.count == 2));
-        assert!(patterns.iter().any(|p| p.pattern.contains("writes") && p.count == 1));
+        let summary: Vec<(&str, usize)> = patterns
+            .iter()
+            .map(|p| (p.pattern.as_str(), p.count))
+            .collect();
+        assert_eq!(
+            summary,
+            [("reads .confidence", 2), ("writes .confidence", 1)]
+        );
     }
 
     #[test]
     fn test_group_empty() {
-        let patterns = group_by_pattern(&[]);
-        assert!(patterns.is_empty());
+        assert!(group_by_pattern(&[]).is_empty());
+        assert_eq!(format_impact_report("anything", &[]), "");
     }
 
     #[test]
-    fn test_format_report() {
-        let patterns = vec![ReferencePattern {
-            pattern: "calls chunk_text".into(),
-            count: 47,
-            example_files: vec!["a.rs".into(), "b.rs".into(), "c.rs".into()],
-            total_files: 12,
-        }];
-        let report = format_impact_report("chunk_text", &patterns);
-        assert!(report.contains("IMPACT: chunk_text"));
-        assert!(report.contains("47"));
-        assert!(report.contains("12 files"));
-        assert!(report.contains("+9")); // 12 - 3 example files
-    }
-
-    #[test]
-    fn test_sorted_by_count() {
+    fn test_sorted_by_count_then_pattern() {
         let refs = vec![
             make_ref("a.rs", "func", RefType::Calls),
+            make_ref("b.rs", "zeta", RefType::Calls),
             make_ref("b.rs", "field", RefType::ReadsField),
             make_ref("c.rs", "field", RefType::ReadsField),
             make_ref("d.rs", "field", RefType::ReadsField),
         ];
-        let patterns = group_by_pattern(&refs);
-        assert!(patterns[0].count >= patterns[1].count, "Should be sorted by count desc");
+        let order: Vec<String> = group_by_pattern(&refs)
+            .into_iter()
+            .map(|p| p.pattern)
+            .collect();
+        assert_eq!(order, ["reads .field", "calls func", "calls zeta"]);
     }
 
     #[test]
@@ -173,6 +159,37 @@ mod tests {
         ];
         let patterns = group_by_pattern(&refs);
         assert_eq!(patterns[0].count, 2);
-        assert_eq!(patterns[0].total_files, 1); // deduplicated
+        assert_eq!(patterns[0].files, ["a.rs"]);
+    }
+
+    #[test]
+    fn test_format_report_counts_distinct_files_across_patterns() {
+        // a.rs both reads and writes the field: 3 references in 2 files.
+        let refs = vec![
+            make_ref("src/a.rs", "Node.confidence", RefType::ReadsField),
+            make_ref("src/b.rs", "Node.confidence", RefType::ReadsField),
+            make_ref("src/a.rs", "Node.confidence", RefType::WritesField),
+        ];
+        assert_eq!(
+            format_impact_report("Node.confidence", &refs),
+            "⚠️ IMPACT: Node.confidence\n\
+             REFERENCES: 3 in 2 files\n\
+             PATTERNS:\n  \
+             2x reads .Node.confidence — src/a.rs, src/b.rs\n  \
+             1x writes .Node.confidence — src/a.rs\n"
+        );
+    }
+
+    #[test]
+    fn test_format_report_shortens_long_file_lists() {
+        let refs: Vec<CodeReference> = (0..12)
+            .map(|i| make_ref(&format!("f{i:02}.rs"), "chunk_text", RefType::Calls))
+            .collect();
+        let report = format_impact_report("chunk_text", &refs);
+        assert!(report.contains("REFERENCES: 12 in 12 files"), "{report}");
+        assert!(
+            report.contains("12x calls chunk_text — f00.rs, f01.rs, f02.rs +9"),
+            "{report}"
+        );
     }
 }

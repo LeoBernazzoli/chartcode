@@ -1,6 +1,6 @@
-/// Parser for Claude Code conversation JSONL files.
-/// Extracts user messages and assistant text responses into
-/// clean conversation text suitable for KG extraction.
+//! Parser for Claude Code conversation JSONL files.
+//! Extracts user messages and assistant text responses into
+//! clean conversation text suitable for KG extraction.
 
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ pub struct Conversation {
 
 #[derive(Debug, Clone)]
 pub struct ConversationMessage {
-    pub role: String,      // "user" or "assistant"
+    pub role: String, // "user" or "assistant"
     pub content: String,
     pub timestamp: String,
 }
@@ -29,7 +29,11 @@ impl Conversation {
             if text.len() >= max_chars {
                 break;
             }
-            let prefix = if msg.role == "user" { "User" } else { "Assistant" };
+            let prefix = if msg.role == "user" {
+                "User"
+            } else {
+                "Assistant"
+            };
             text.push_str(&format!("[{}]: {}\n\n", prefix, msg.content));
         }
         if text.len() > max_chars {
@@ -74,7 +78,8 @@ impl Conversation {
         // Check if everything fits
         let total: usize = condensed.iter().map(|(r, t)| r.len() + t.len() + 10).sum();
         if total <= max_chars {
-            return condensed.iter()
+            return condensed
+                .iter()
                 .map(|(r, t)| format!("[{}]: {}\n\n", r, t))
                 .collect();
         }
@@ -83,9 +88,9 @@ impl Conversation {
         let n = condensed.len();
         let mut text = String::new();
         let sections = [
-            (0, n / 5, max_chars / 5),                    // start: 20%
-            (n * 2 / 5, n * 3 / 5, max_chars * 2 / 5),   // middle: 40%
-            (n * 4 / 5, n, max_chars * 2 / 5),            // end: 40%
+            (0, n / 5, max_chars / 5),                 // start: 20%
+            (n * 2 / 5, n * 3 / 5, max_chars * 2 / 5), // middle: 40%
+            (n * 4 / 5, n, max_chars * 2 / 5),         // end: 40%
         ];
 
         for (start, end, budget) in &sections {
@@ -162,14 +167,14 @@ impl Conversation {
     pub fn is_automated(&self) -> bool {
         // Automated conversations typically have exactly 2 messages
         // and the user message starts with extraction/analysis prompts
-        if self.messages.len() <= 2 {
-            if let Some(first) = self.messages.first() {
-                let content = first.content.to_lowercase();
-                return content.starts_with("extract entities")
-                    || content.starts_with("analyze this text")
-                    || content.starts_with("read and follow")
-                    || content.contains("return only a valid json");
-            }
+        if self.messages.len() <= 2
+            && let Some(first) = self.messages.first()
+        {
+            let content = first.content.to_lowercase();
+            return content.starts_with("extract entities")
+                || content.starts_with("analyze this text")
+                || content.starts_with("read and follow")
+                || content.contains("return only a valid json");
         }
         false
     }
@@ -207,10 +212,10 @@ pub fn parse_conversation(path: &Path) -> Option<Conversation> {
             Err(_) => continue,
         };
 
-        if session_id.is_empty() {
-            if let Some(sid) = &parsed.session_id {
-                session_id = sid.clone();
-            }
+        if session_id.is_empty()
+            && let Some(sid) = &parsed.session_id
+        {
+            session_id = sid.clone();
         }
 
         let msg_type = parsed.msg_type.as_deref().unwrap_or("");
@@ -233,16 +238,16 @@ pub fn parse_conversation(path: &Path) -> Option<Conversation> {
 
             // Deduplicate: assistant messages can appear multiple times
             // (streaming chunks). Keep only the last/longest for each timestamp group.
-            if role == "assistant" {
-                if let Some(last) = messages.last_mut() {
-                    let last_msg: &mut ConversationMessage = last;
-                    if last_msg.role == "assistant" && last_msg.timestamp == timestamp {
-                        // Same assistant turn - keep the longer content
-                        if content.len() > last_msg.content.len() {
-                            last_msg.content = content;
-                        }
-                        continue;
+            if role == "assistant"
+                && let Some(last) = messages.last_mut()
+            {
+                let last_msg: &mut ConversationMessage = last;
+                if last_msg.role == "assistant" && last_msg.timestamp == timestamp {
+                    // Same assistant turn - keep the longer content
+                    if content.len() > last_msg.content.len() {
+                        last_msg.content = content;
                     }
+                    continue;
                 }
             }
 
@@ -284,7 +289,8 @@ fn extract_text_content(content: &Option<serde_json::Value>) -> String {
                         "tool_use" => {
                             // Include tool name for context
                             if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
-                                let input = obj.get("input")
+                                let input = obj
+                                    .get("input")
                                     .and_then(|v| v.as_object())
                                     .map(|o| {
                                         // Extract key parameters
@@ -346,10 +352,13 @@ pub fn find_conversations(project_path: &Path) -> Vec<PathBuf> {
         if let Ok(entries) = std::fs::read_dir(&claude_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.contains(&project_path.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy().to_string())
-                {
+                if name.contains(
+                    &project_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string(),
+                ) {
                     return find_jsonl_files(&entry.path());
                 }
             }

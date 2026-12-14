@@ -59,10 +59,8 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 name = "chartcode"
 version = "0.4.1"
 dependencies = [
- "glob",
  "ignore",
  "pyo3",
- "regex",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -150,12 +148,6 @@ dependencies = [
  "wasip2",
  "wasip3",
 ]
-
-[[package]]
-name = "glob"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
 
 [[package]]
 name = "globset"

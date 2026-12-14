@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ImportanceTier {
     Critical,
     Significant,
+    #[default]
     Minor,
 }
 
@@ -14,12 +15,6 @@ impl ImportanceTier {
             ImportanceTier::Significant => 0.6,
             ImportanceTier::Minor => 0.3,
         }
-    }
-}
-
-impl Default for ImportanceTier {
-    fn default() -> Self {
-        ImportanceTier::Minor
     }
 }
 

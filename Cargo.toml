@@ -7,20 +7,20 @@ license = "Apache-2.0"
 repository = "https://github.com/LeoBernazzoli/chartcode"
 
 [lib]
-name = "autoclaw"
+name = "chartcode"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["python"]
+default = []
+# Optional PyO3 bindings for the graph API (src/python.rs).
+# Not used by the CLI or the Claude Code plugin.
 python = ["pyo3"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rmp-serde = "1"
-glob = "0.3"
 ignore = "0.4"
-regex = "1"
 thiserror = "2"
 toml = "0.8"
 tree-sitter = "0.24"

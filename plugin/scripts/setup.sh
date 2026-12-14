@@ -32,15 +32,14 @@ else
         echo "Chartcode: installed to ${PLUGIN_DATA}/bin/chartcode" >&2
     else
         echo "Chartcode: could not download binary. Install manually:" >&2
-        echo "  npm install -g chartcode" >&2
-        echo "  or: cargo install chartcode" >&2
+        echo "  cargo install --git https://github.com/LeoBernazzoli/chartcode" >&2
         echo "  or: download from https://github.com/LeoBernazzoli/chartcode/releases" >&2
         exit 0
     fi
 fi
 
 # 2. If no KG exists, tell the user to run init
-KG_PATH="${AUTOCLAW_KG:-./knowledge.kg}"
+KG_PATH="${CHARTCODE_KG:-${AUTOCLAW_KG:-./knowledge.kg}}"
 if [ ! -f "$KG_PATH" ]; then
     echo "Chartcode: run /chartcode:start to index your project" >&2
     exit 0

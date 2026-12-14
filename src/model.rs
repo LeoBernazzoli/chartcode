@@ -78,6 +78,11 @@ impl Node {
         }
     }
 
+    /// Last segment of a dotted name: `User.password_hash` -> `password_hash`.
+    pub fn short_name(&self) -> &str {
+        self.name.rsplit('.').next().unwrap_or(&self.name)
+    }
+
     /// Normalized name for matching (lowercase, trimmed).
     pub fn normalized_name(&self) -> String {
         self.name.trim().to_lowercase()

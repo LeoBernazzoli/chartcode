@@ -2,7 +2,7 @@ use serde::Deserialize;
 
 use crate::graph::KnowledgeGraph;
 use crate::model::*;
-use crate::tier::{relevance, ImportanceTier};
+use crate::tier::{ImportanceTier, relevance};
 
 // ── Input types (from Haiku extraction JSON) ─────────────────────
 
@@ -186,7 +186,14 @@ pub fn reconcile(kg: &mut KnowledgeGraph, input: &ReconcileInput) -> ReconcileRe
         let to_id = kg.lookup(&rel.to).map(|n| n.id);
 
         if let (Some(from), Some(to)) = (from_id, to_id) {
-            let edge = Edge::new(0, from, to, rel.relation_type.clone(), 0.8, Source::Conversation);
+            let edge = Edge::new(
+                0,
+                from,
+                to,
+                rel.relation_type.clone(),
+                0.8,
+                Source::Conversation,
+            );
             match kg.add_edge(edge) {
                 Ok(_) => report.edges_added += 1,
                 Err(e) => report
@@ -210,13 +217,7 @@ pub fn garbage_collect(kg: &mut KnowledgeGraph, threshold: f64, now: u64) -> usi
             if matches!(n.source, Source::CodeAnalysis { .. }) {
                 return false;
             }
-            let r = relevance(
-                n.tier,
-                n.created_at,
-                now,
-                n.superseded_by.is_some(),
-                false,
-            );
+            let r = relevance(n.tier, n.created_at, now, n.superseded_by.is_some(), false);
             r < threshold
         })
         .map(|n| n.id)

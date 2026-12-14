@@ -113,7 +113,10 @@ pub fn prepare_extraction(
         let remainder = existing_entities.len().saturating_sub(30);
         let mut result = list.join("\n");
         if remainder > 0 {
-            result.push_str(&format!("\n... and {} more entities in the graph", remainder));
+            result.push_str(&format!(
+                "\n... and {} more entities in the graph",
+                remainder
+            ));
         }
         result
     };

@@ -32,16 +32,6 @@
           }
         ]
       }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "(chartcode snapshot \"$TRANSCRIPT_PATH\" --all-since-last 2>/dev/null || \"${CLAUDE_PLUGIN_DATA}/bin/chartcode\" snapshot \"$TRANSCRIPT_PATH\" --all-since-last 2>/dev/null) || true"
-          }
-        ]
-      }
     ]
   }
 }

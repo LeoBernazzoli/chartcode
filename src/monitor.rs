@@ -15,8 +15,8 @@ pub fn check_context_usage(
     threshold: u64,
     window_size: u64,
 ) -> Result<UsageResult, String> {
-    let file =
-        std::fs::File::open(transcript_path).map_err(|e| format!("Cannot open transcript: {}", e))?;
+    let file = std::fs::File::open(transcript_path)
+        .map_err(|e| format!("Cannot open transcript: {}", e))?;
     let reader = BufReader::new(file);
 
     let mut last_usage: Option<(u64, u64, u64)> = None;
@@ -32,22 +32,22 @@ pub fn check_context_usage(
             Err(_) => continue, // Skip malformed lines
         };
 
-        if v.get("type").and_then(|t| t.as_str()) == Some("assistant") {
-            if let Some(usage) = v.pointer("/message/usage") {
-                let input = usage
-                    .get("input_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let cache_create = usage
-                    .get("cache_creation_input_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let cache_read = usage
-                    .get("cache_read_input_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                last_usage = Some((input, cache_create, cache_read));
-            }
+        if v.get("type").and_then(|t| t.as_str()) == Some("assistant")
+            && let Some(usage) = v.pointer("/message/usage")
+        {
+            let input = usage
+                .get("input_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let cache_create = usage
+                .get("cache_creation_input_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let cache_read = usage
+                .get("cache_read_input_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            last_usage = Some((input, cache_create, cache_read));
         }
     }
 
@@ -55,11 +55,7 @@ pub fn check_context_usage(
         last_usage.ok_or_else(|| "No assistant message with usage found".to_string())?;
 
     let used = input + cache_create + cache_read;
-    let pct = if window_size > 0 {
-        (used * 100) / window_size
-    } else {
-        0
-    };
+    let pct = (used * 100).checked_div(window_size).unwrap_or(0);
 
     Ok(UsageResult {
         used_tokens: used,
