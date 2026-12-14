@@ -94,7 +94,7 @@ pub fn generate_project_map(kg: &KnowledgeGraph) -> String {
         }
     }
     // Most referenced first; `files` is sorted, so ties stay alphabetical.
-    file_stats.sort_by(|a, b| b.2.cmp(&a.2));
+    file_stats.sort_by_key(|&(_, _, refs_in)| std::cmp::Reverse(refs_in));
 
     output.push_str("Files by inbound references:\n");
     for (file, entities, refs_in) in &file_stats {

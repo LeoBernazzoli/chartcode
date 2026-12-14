@@ -246,12 +246,8 @@ fn extract_entity_universal(
                 }
             }
             // Type-annotated fields: name: str, email: str = "default"
-            "typed_parameter" | "typed_default_parameter" => {
-                if parent_type.is_some() {
-                    ("Field", true)
-                } else {
-                    ("", false)
-                }
+            "typed_parameter" | "typed_default_parameter" if parent_type.is_some() => {
+                ("Field", true)
             }
             _ => ("", false),
         },
@@ -405,10 +401,9 @@ fn extract_entity_universal(
     }
 
     // Prefix field names with parent type (like Rust Node.confidence)
-    let name = if entity_type == "Field" && parent_type.is_some() {
-        format!("{}.{}", parent_type.unwrap(), name)
-    } else {
-        name
+    let name = match parent_type {
+        Some(parent) if entity_type == "Field" => format!("{}.{}", parent, name),
+        _ => name,
     };
 
     let sig = first_line(node_text(node, source)).trim().to_string();
@@ -521,15 +516,15 @@ fn extract_ref_universal(
                 // Scoped call: Module::func() or Module.func()
                 "scoped_identifier" => {
                     let text = node_text(&func, source);
-                    if let Some(name) = text.rsplit(&['.', ':'][..]).next() {
-                        if !name.is_empty() {
-                            refs.push(CodeReference {
-                                source_file: file.into(),
-                                source_line: node.start_position().row + 1,
-                                target_name: name.to_string(),
-                                ref_type: RefType::Calls,
-                            });
-                        }
+                    if let Some(name) = text.rsplit(&['.', ':'][..]).next()
+                        && !name.is_empty()
+                    {
+                        refs.push(CodeReference {
+                            source_file: file.into(),
+                            source_line: node.start_position().row + 1,
+                            target_name: name.to_string(),
+                            ref_type: RefType::Calls,
+                        });
                     }
                 }
                 _ => {}
@@ -624,35 +619,36 @@ fn extract_ref_universal(
     }
 
     // Python class inheritance: class Child(Base): ...
-    if matches!(style, LangStyle::Python) && kind == "class_definition" {
-        if let Some(superclasses) = node.child_by_field_name("superclasses") {
-            let mut names = std::collections::BTreeSet::new();
-            collect_python_superclass_names(&superclasses, source, &mut names);
-            for name in names {
-                if !is_builtin(&name, style) && !is_primitive_type(&name, style) {
-                    refs.push(CodeReference {
-                        source_file: file.into(),
-                        source_line: node.start_position().row + 1,
-                        target_name: name,
-                        ref_type: RefType::UsesType,
-                    });
-                }
+    if matches!(style, LangStyle::Python)
+        && kind == "class_definition"
+        && let Some(superclasses) = node.child_by_field_name("superclasses")
+    {
+        let mut names = std::collections::BTreeSet::new();
+        collect_python_superclass_names(&superclasses, source, &mut names);
+        for name in names {
+            if !is_builtin(&name, style) && !is_primitive_type(&name, style) {
+                refs.push(CodeReference {
+                    source_file: file.into(),
+                    source_line: node.start_position().row + 1,
+                    target_name: name,
+                    ref_type: RefType::UsesType,
+                });
             }
         }
     }
 
     // ── KEYWORD ARGUMENTS (Python: password_hash=value → WritesField) ──
-    if kind == "keyword_argument" {
-        if let Some(name_node) = node.child_by_field_name("name") {
-            let name = node_text(&name_node, source).to_string();
-            if name.len() >= 3 && !is_builtin(&name, style) {
-                refs.push(CodeReference {
-                    source_file: file.into(),
-                    source_line: node.start_position().row + 1,
-                    target_name: name,
-                    ref_type: RefType::WritesField,
-                });
-            }
+    if kind == "keyword_argument"
+        && let Some(name_node) = node.child_by_field_name("name")
+    {
+        let name = node_text(&name_node, source).to_string();
+        if name.len() >= 3 && !is_builtin(&name, style) {
+            refs.push(CodeReference {
+                source_file: file.into(),
+                source_line: node.start_position().row + 1,
+                target_name: name,
+                ref_type: RefType::WritesField,
+            });
         }
     }
 
@@ -756,10 +752,10 @@ fn collect_python_superclass_names(
             }
         }
         "dotted_name" => {
-            if let Some(name) = node_text(node, source).rsplit('.').next() {
-                if looks_like_python_type_name(name) {
-                    names.insert(name.to_string());
-                }
+            if let Some(name) = node_text(node, source).rsplit('.').next()
+                && looks_like_python_type_name(name)
+            {
+                names.insert(name.to_string());
             }
         }
         "identifier" => {
@@ -1126,30 +1122,28 @@ fn extract_references(
                 })
                 .unwrap_or(false);
 
-            if !is_method_call {
-                if let Some(field_node) = node.child_by_field_name("field") {
-                    let field_name = node_text(&field_node, source).to_string();
-                    // Determine if read or write
-                    let is_write = node
-                        .parent()
-                        .map(|p| {
-                            p.kind() == "assignment_expression"
-                                && p.child_by_field_name("left")
-                                    .map(|l| l.id() == node.id())
-                                    .unwrap_or(false)
-                        })
-                        .unwrap_or(false);
-                    refs.push(CodeReference {
-                        source_file: file.into(),
-                        source_line: node.start_position().row + 1,
-                        target_name: field_name,
-                        ref_type: if is_write {
-                            RefType::WritesField
-                        } else {
-                            RefType::ReadsField
-                        },
-                    });
-                }
+            if !is_method_call && let Some(field_node) = node.child_by_field_name("field") {
+                let field_name = node_text(&field_node, source).to_string();
+                // Determine if read or write
+                let is_write = node
+                    .parent()
+                    .map(|p| {
+                        p.kind() == "assignment_expression"
+                            && p.child_by_field_name("left")
+                                .map(|l| l.id() == node.id())
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                refs.push(CodeReference {
+                    source_file: file.into(),
+                    source_line: node.start_position().row + 1,
+                    target_name: field_name,
+                    ref_type: if is_write {
+                        RefType::WritesField
+                    } else {
+                        RefType::ReadsField
+                    },
+                });
             }
         }
         "type_identifier" => {
@@ -1901,7 +1895,7 @@ func (s *Server) Start() {
     fmt.Println("Starting")
 }
 "#;
-        let (entities, refs) = parse_file(code, "main.go");
+        let (entities, _) = parse_file(code, "main.go");
         assert!(
             entities
                 .iter()
@@ -1932,7 +1926,7 @@ type ChainHandler struct {
     Endpoint any
 }
 "#;
-        let (entities, _refs) = parse_file(code, "chain.go");
+        let (entities, _) = parse_file(code, "chain.go");
         assert!(
             entities
                 .iter()
@@ -1955,7 +1949,7 @@ public class UserService {
     }
 }
 "#;
-        let (entities, refs) = parse_file(code, "UserService.java");
+        let (entities, _) = parse_file(code, "UserService.java");
         assert!(
             entities
                 .iter()
@@ -2007,7 +2001,7 @@ class PetController {
     private final OwnerRepository owners;
 }
 "#;
-        let (entities, _refs) = parse_file(code, "PetController.java");
+        let (entities, _) = parse_file(code, "PetController.java");
         assert!(
             entities
                 .iter()

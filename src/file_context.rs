@@ -15,8 +15,27 @@ pub fn file_context(kg: &KnowledgeGraph, file_path: &str, budget: usize) -> Stri
 
     // 1. Find code entities from this file
     for node in kg.all_nodes() {
-        if let Source::CodeAnalysis { ref file } = node.source {
-            if file == file_path || file_path.ends_with(file) || file.ends_with(file_path) {
+        if let Source::CodeAnalysis { ref file } = node.source
+            && (file == file_path || file_path.ends_with(file) || file.ends_with(file_path))
+        {
+            let line = format!(
+                "- **{}** ({}): {}\n",
+                node.name, node.node_type, node.definition
+            );
+            if total + line.len() > char_budget {
+                break;
+            }
+            output.push_str(&line);
+            total += line.len();
+        }
+    }
+
+    // 2. Find semantic facts related to this file
+    for node in kg.all_nodes() {
+        match &node.source {
+            Source::Conversation | Source::Document { .. } | Source::Memory
+                if (node.name.contains(file_stem) || node.definition.contains(file_stem)) =>
+            {
                 let line = format!(
                     "- **{}** ({}): {}\n",
                     node.name, node.node_type, node.definition
@@ -26,25 +45,6 @@ pub fn file_context(kg: &KnowledgeGraph, file_path: &str, budget: usize) -> Stri
                 }
                 output.push_str(&line);
                 total += line.len();
-            }
-        }
-    }
-
-    // 2. Find semantic facts related to this file
-    for node in kg.all_nodes() {
-        match &node.source {
-            Source::Conversation | Source::Document { .. } | Source::Memory => {
-                if node.name.contains(file_stem) || node.definition.contains(file_stem) {
-                    let line = format!(
-                        "- **{}** ({}): {}\n",
-                        node.name, node.node_type, node.definition
-                    );
-                    if total + line.len() > char_budget {
-                        break;
-                    }
-                    output.push_str(&line);
-                    total += line.len();
-                }
             }
             _ => {}
         }

@@ -1,5 +1,5 @@
-/// Text chunking with overlap for knowledge extraction.
-/// Chunks at sentence boundaries to avoid splitting entities mid-sentence.
+//! Text chunking with overlap for knowledge extraction.
+//! Chunks at sentence boundaries to avoid splitting entities mid-sentence.
 
 /// A chunk of text with metadata.
 #[derive(Debug, Clone)]

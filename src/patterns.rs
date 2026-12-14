@@ -42,7 +42,7 @@ pub fn group_by_pattern(refs: &[CodeReference]) -> Vec<ReferencePattern> {
         })
         .collect();
     // Stable sort: equal counts keep the alphabetical order of the map.
-    patterns.sort_by(|a, b| b.count.cmp(&a.count));
+    patterns.sort_by_key(|p| std::cmp::Reverse(p.count));
     patterns
 }
 

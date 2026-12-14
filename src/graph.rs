@@ -175,10 +175,10 @@ impl KnowledgeGraph {
         let norm = name.trim().to_lowercase();
 
         // 1. Exact match on name or alias
-        if let Some(ids) = self.index_by_name.get(&norm) {
-            if let Some(id) = ids.first() {
-                return self.nodes.get(id);
-            }
+        if let Some(ids) = self.index_by_name.get(&norm)
+            && let Some(id) = ids.first()
+        {
+            return self.nodes.get(id);
         }
 
         // 2. Try common variants: singular/plural
@@ -188,10 +188,10 @@ impl KnowledgeGraph {
             format!("{}s", norm)
         }];
         for variant in &variants {
-            if let Some(ids) = self.index_by_name.get(variant.as_str()) {
-                if let Some(id) = ids.first() {
-                    return self.nodes.get(id);
-                }
+            if let Some(ids) = self.index_by_name.get(variant.as_str())
+                && let Some(id) = ids.first()
+            {
+                return self.nodes.get(id);
             }
         }
 
@@ -638,8 +638,8 @@ impl KnowledgeGraph {
                         } else {
                             edge.from
                         };
-                        if !visited.contains_key(&next) {
-                            visited.insert(next, (current, idx));
+                        if let std::collections::hash_map::Entry::Vacant(e) = visited.entry(next) {
+                            e.insert((current, idx));
                             queue.push_back(next);
                         }
                     }
@@ -867,6 +867,7 @@ impl KnowledgeGraph {
     /// Connect orphan nodes bidirectionally:
     /// 1. Scan orphan definitions for mentions of other entities
     /// 2. Scan other entities' definitions for mentions of orphan names
+    ///
     /// Creates "mentions" edges. Returns the number of new connections.
     pub fn connect_orphans(&mut self) -> usize {
         let mut connected: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
@@ -1069,7 +1070,7 @@ impl KnowledgeGraph {
     /// Get the most recently added nodes.
     pub fn recent(&self, limit: usize) -> Vec<&Node> {
         let mut nodes: Vec<&Node> = self.nodes.values().collect();
-        nodes.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        nodes.sort_by_key(|n| std::cmp::Reverse(n.created_at));
         nodes.truncate(limit);
         nodes
     }

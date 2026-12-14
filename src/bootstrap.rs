@@ -159,10 +159,8 @@ fn build_unique_global_lookup(
                 matched_idx = Some(*candidate_idx);
             }
         }
-        if !ambiguous {
-            if let Some(candidate_idx) = matched_idx {
-                unique.insert(key.clone(), candidate_idx);
-            }
+        if !ambiguous && let Some(candidate_idx) = matched_idx {
+            unique.insert(key.clone(), candidate_idx);
         }
     }
     unique

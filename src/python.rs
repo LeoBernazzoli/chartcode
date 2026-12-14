@@ -523,14 +523,14 @@ fn get_claude_conversation_text(
 
     for file in files {
         let filename = file.file_name().and_then(|f| f.to_str()).unwrap_or("");
-        if filename.contains(session_id) {
-            if let Some(conv) = crate::claude_parser::parse_conversation(&file) {
-                return Some(match mode {
-                    "user" => conv.user_messages_text(max_chars),
-                    "all" => conv.to_text(max_chars),
-                    _ => conv.substantive_text(max_chars),
-                });
-            }
+        if filename.contains(session_id)
+            && let Some(conv) = crate::claude_parser::parse_conversation(&file)
+        {
+            return Some(match mode {
+                "user" => conv.user_messages_text(max_chars),
+                "all" => conv.to_text(max_chars),
+                _ => conv.substantive_text(max_chars),
+            });
         }
     }
     None

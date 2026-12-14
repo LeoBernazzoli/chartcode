@@ -29,10 +29,10 @@ impl EntityResolver {
 
                 // Fuzzy match
                 let similarity = self.sequence_similarity(&candidate_norm, &existing_name);
-                if similarity >= self.threshold {
-                    if best_match.is_none() || similarity > best_match.unwrap().1 {
-                        best_match = Some((node.id, similarity));
-                    }
+                if similarity >= self.threshold
+                    && (best_match.is_none() || similarity > best_match.unwrap().1)
+                {
+                    best_match = Some((node.id, similarity));
                 }
             }
         }
