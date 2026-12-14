@@ -10,7 +10,6 @@ use chartcode::reconcile::{
     reconcile,
 };
 use chartcode::relevant::find_relevant;
-use chartcode::snapshot::extract_heuristic;
 use chartcode::tier::ImportanceTier;
 use chartcode::treesitter::parse_rust_code;
 use chartcode::{load_or_create, save};
@@ -201,14 +200,6 @@ fn test_full_pipeline() {
     save(&kg, &kg_path).unwrap();
     let loaded = load_or_create(&kg_path).unwrap();
     assert_eq!(loaded.stats().node_count, kg.stats().node_count);
-
-    // 14. Heuristic snapshot extraction
-    let text = "We decided to use MessagePack for storage because it's compact. The bug was caused by incorrect serialization of Option fields.";
-    let facts = extract_heuristic(text);
-    assert!(
-        !facts.is_empty(),
-        "Should extract facts from conversation text"
-    );
 }
 
 /// Test that tree-sitter can parse our actual codebase

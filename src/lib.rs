@@ -19,7 +19,6 @@ pub mod quick_index;
 pub mod reconcile;
 pub mod relevant;
 pub mod resolver;
-pub mod snapshot;
 pub mod storage;
 pub mod sync_rules;
 pub mod tick;

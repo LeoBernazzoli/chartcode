@@ -61,7 +61,6 @@ version = "0.4.1"
 dependencies = [
  "ignore",
  "pyo3",
- "regex",
  "rmp-serde",
  "serde",
  "serde_json",

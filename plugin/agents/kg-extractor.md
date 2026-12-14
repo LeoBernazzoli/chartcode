@@ -1,6 +1,6 @@
 ---
 name: kg-extractor
-description: Extract semantic knowledge from conversation transcripts into the knowledge graph. Used during compaction to preserve decisions, errors, and relationships that would be lost.
+description: Extract decisions, error resolutions and relationships from a conversation transcript and merge them into the knowledge graph with `chartcode reconcile`.
 model: haiku
 tools: Bash, Read
 ---
