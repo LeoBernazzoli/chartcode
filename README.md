@@ -55,13 +55,13 @@ flowchart LR
    from the file that contains them. Each reference is resolved in the
    closest scope that defines the name: the same file, then the files it
    imports (including monorepo package names and one level of re-exports),
-   then a unique match across the project. Ambiguous names are skipped
-   rather than guessed. Indexing tRPC (940 files) takes about half a second
-   on an Apple M6.
+   then the whole project, but only if the name is defined exactly once
+   there. Anything still ambiguous stays unlinked rather than guessed.
+   Indexing tRPC (940 files) takes about half a second on an Apple M6.
 2. **Rules.** `init` also writes `.claude/rules/`: a project map and the
-   recorded decisions, which load in every session, and one rule per source
-   file with the reference counts of its definitions, which Claude Code
-   loads when it works on that file.
+   recorded decisions, which load in every session, and a rule for each
+   source file with more than three definitions, listing how often each one
+   is referenced. Claude Code loads a file's rule when it works on that file.
 3. **Impact before edits.** The plugin's PreToolUse hook sends every
    Edit/Write call to `chartcode impact-from-diff`. It finds the definitions
    named in the replaced text and adds a short report to Claude's context,
@@ -182,10 +182,15 @@ and the accuracy benchmark.
 - **Static, name-based resolution.** There is no type inference.
   Calls through traits, interfaces or dynamic dispatch, reflection, macros
   and generated code can be missed. Rust paths such as `Edge::new()` do not
-  count as uses of `Edge`. When a name is ambiguous, no edge is created.
+  count as uses of `Edge`. If several files define a name and none of them
+  is in scope, no edge is created.
 - **File-level answers.** The graph records which files reference a
   definition, not on which lines.
-- **A type's own file counts as a use of it**, because the type's name appears in its definition.
+- **Java and C# are only partly covered.** In Java, only type uses become
+  edges, not method calls or field access. In C#, definitions are indexed
+  but no references are linked.
+- **In Rust, Go and TypeScript, a type's own file counts as a use of it**,
+  because the type's name appears in its definition.
 - **Edits during a session.** After each edit, the PostToolUse hook
   re-parses the file only if it is Rust, and does not re-resolve
   references. Run `chartcode init` again after larger changes.
