@@ -1,5 +1,6 @@
 //! End-to-end tests of the `chartcode` binary on a small temporary project.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -134,6 +135,26 @@ fn init_builds_graph_rules_and_index_then_answers_impact_queries() {
     );
 }
 
+/// `chartcode reconcile` input that records a decision about `User`.
+const BCRYPT_DECISION: &str = r#"{
+    "new_facts": [{
+        "name": "Hash passwords with bcrypt",
+        "type": "Decision",
+        "tier": "critical",
+        "definition": "User passwords are stored as bcrypt hashes"
+    }],
+    "relations": [{"from": "Hash passwords with bcrypt", "to": "User", "type": "affects"}]
+}"#;
+
+/// The number after `label` in `chartcode stats` output.
+fn stat(stats: &str, label: &str) -> usize {
+    stats
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(label))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no `{label}` in:\n{stats}"))
+}
+
 #[test]
 fn init_again_rebuilds_the_code_graph_and_keeps_decisions() {
     let dir = tempfile::tempdir().unwrap();
@@ -142,31 +163,15 @@ fn init_again_rebuilds_the_code_graph_and_keeps_decisions() {
     let first = stdout(&chartcode(dir.path(), &["stats"], None));
 
     // Record a decision about User, then index the project again.
-    let decision = r#"{
-        "new_facts": [{
-            "name": "Hash passwords with bcrypt",
-            "type": "Decision",
-            "tier": "critical",
-            "definition": "User passwords are stored as bcrypt hashes"
-        }],
-        "relations": [{"from": "Hash passwords with bcrypt", "to": "User", "type": "affects"}]
-    }"#;
-    chartcode(dir.path(), &["reconcile"], Some(decision));
+    chartcode(dir.path(), &["reconcile"], Some(BCRYPT_DECISION));
     chartcode(dir.path(), &["init"], None);
     let second = stdout(&chartcode(dir.path(), &["stats"], None));
 
     // The same code graph as before, plus the decision and its edge.
-    let count = |stats: &str, label: &str| -> usize {
-        stats
-            .lines()
-            .find_map(|line| line.trim().strip_prefix(label))
-            .and_then(|n| n.trim().parse().ok())
-            .unwrap_or_else(|| panic!("no `{label}` in:\n{stats}"))
-    };
     for label in ["Nodes:", "Edges:"] {
         assert_eq!(
-            count(&second, label),
-            count(&first, label) + 1,
+            stat(&second, label),
+            stat(&first, label) + 1,
             "{label}\nafter the first init:\n{first}\nafter the second:\n{second}"
         );
     }
@@ -175,6 +180,79 @@ fn init_again_rebuilds_the_code_graph_and_keeps_decisions() {
         impact.contains("**Hash passwords with bcrypt** (affects)"),
         "{impact}"
     );
+}
+
+#[test]
+fn reindex_updates_the_edited_file_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    write_sample_project(dir.path());
+    chartcode(dir.path(), &["init"], None);
+    chartcode(dir.path(), &["reconcile"], Some(BCRYPT_DECISION));
+    let before = stdout(&chartcode(dir.path(), &["stats"], None));
+
+    // Claude adds a method to User. The PostToolUse hook passes the
+    // absolute path; `init` recorded the path relative to the project.
+    let models = dir.path().join("app/models.py");
+    std::fs::write(
+        &models,
+        "class User:\n    def __init__(self, name):\n        self.name = name\n\n    \
+         def display_name(self):\n        return self.name.title()\n",
+    )
+    .unwrap();
+    chartcode(dir.path(), &["reindex", models.to_str().unwrap()], None);
+
+    // One more node, the new method, and no copy of the file's nodes.
+    let after = stdout(&chartcode(dir.path(), &["stats"], None));
+    assert_eq!(
+        stat(&after, "Nodes:"),
+        stat(&before, "Nodes:") + 1,
+        "before:\n{before}\nafter:\n{after}"
+    );
+    let export = stdout(&chartcode(dir.path(), &["export"], None));
+    let graph: serde_json::Value = serde_json::from_str(&export).unwrap();
+    let files: BTreeSet<&str> = graph["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|node| node["source"]["CodeAnalysis"]["file"].as_str())
+        .collect();
+    assert_eq!(
+        files,
+        BTreeSet::from(["app/auth.py", "app/models.py", "app/routes.py"])
+    );
+
+    // The other files' references to User and the decision about it stay.
+    let impact = stdout(&chartcode(dir.path(), &["impact", "User"], None));
+    for expected in [
+        "app/auth.py",
+        "app/routes.py",
+        "**Hash passwords with bcrypt** (affects)",
+    ] {
+        assert!(impact.contains(expected), "{impact}");
+    }
+}
+
+#[test]
+fn reindex_leaves_alone_what_init_does_not_index() {
+    let dir = tempfile::tempdir().unwrap();
+    write_sample_project(dir.path());
+    std::fs::write(dir.path().join("NOTES.md"), "# Notes\n").unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside = elsewhere.path().join("script.py");
+    std::fs::write(&outside, "def main():\n    pass\n").unwrap();
+
+    // The hook also runs in projects without a graph: none is created.
+    chartcode(dir.path(), &["reindex", "app/models.py"], None);
+    assert!(!dir.path().join("knowledge.kg").exists());
+
+    // Files that `init` skips leave the graph file untouched.
+    chartcode(dir.path(), &["init"], None);
+    let graph = || std::fs::read(dir.path().join("knowledge.kg")).unwrap();
+    let before = graph();
+    for path in ["NOTES.md", outside.to_str().unwrap()] {
+        chartcode(dir.path(), &["reindex", path], None);
+    }
+    assert!(graph() == before, "the graph was rewritten");
 }
 
 #[test]

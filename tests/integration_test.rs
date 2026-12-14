@@ -184,7 +184,7 @@ fn test_full_pipeline() {
 
     // 12. Reindex a file — verify code entities update
     let new_code = "pub fn new_function() -> bool { true }";
-    kg.reindex_file("src/tier.rs", new_code);
+    bootstrap::reindex_file(&mut kg, std::path::Path::new("."), "src/tier.rs", new_code);
     assert!(kg.all_nodes().any(|n| n.name == "new_function"));
     // Old entities from tier.rs should be gone
     let old_tier_entities: Vec<_> = kg

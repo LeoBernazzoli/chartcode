@@ -1004,7 +1004,6 @@ pub struct CodeReference {
 }
 
 /// Parse Rust source and return its definitions only (no references).
-/// Used by `chartcode reindex` to refresh a single edited file.
 pub fn parse_rust_code(source: &str, file_path: &str) -> Vec<CodeEntity> {
     parse_rust_code_with_references(source, file_path).0
 }

@@ -2,11 +2,14 @@ use crate::chunker;
 use crate::claude_parser;
 use crate::config::Config;
 use crate::graph::KnowledgeGraph;
-use crate::model::{Node, Source};
+use crate::model::{Node, NodeId, Source};
 use crate::tier::ImportanceTier;
 use crate::treesitter;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+
+/// Extensions of the source files that are indexed.
+const SOURCE_EXTENSIONS: [&str; 9] = ["rs", "py", "ts", "tsx", "js", "jsx", "go", "java", "cs"];
 
 fn normalize_code_path(path: &str) -> String {
     let normalized = path.replace('\\', "/");
@@ -46,6 +49,70 @@ fn is_dependency_path(path: &str) -> bool {
         .any(|component| skip_dirs.contains(&component))
 }
 
+/// Whether a project-relative path names a file that is indexed: one in a
+/// supported language, outside dependency and build directories.
+fn is_source_path(relative_path: &str) -> bool {
+    let extension = Path::new(relative_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    SOURCE_EXTENSIONS.contains(&extension) && !is_dependency_path(relative_path)
+}
+
+/// The walk over a project's files: `.gitignore` and similar files are
+/// honoured, hidden files are included.
+fn project_walk(base_dir: &Path) -> ignore::WalkBuilder {
+    let mut walk = ignore::WalkBuilder::new(base_dir);
+    walk.hidden(false);
+    walk
+}
+
+/// The project-relative path under which [`bootstrap_code_at`] indexes
+/// `path`, if it does: an existing source file in a supported language
+/// under `base_dir`, outside dependency and build directories, and not
+/// ignored by `.gitignore` or similar files. `path` may be absolute, as
+/// the PostToolUse hook passes it, or relative to `base_dir`.
+pub fn indexed_source_path(base_dir: &Path, path: &Path) -> Option<String> {
+    let relative = path_in(base_dir, path)?;
+    let relative_path = normalize_code_path(&relative.to_string_lossy());
+    if !is_source_path(&relative_path) {
+        return None;
+    }
+    // Walk only the directories that lead to the file, so that the same
+    // ignore rules apply as when the whole project is indexed.
+    let target = base_dir.join(&relative);
+    let towards_target = target.clone();
+    let mut walk = project_walk(base_dir);
+    walk.filter_entry(move |entry| towards_target.starts_with(entry.path()));
+    let found = walk
+        .build()
+        .flatten()
+        .any(|entry| entry.path() == target && entry.path().is_file());
+    found.then_some(relative_path)
+}
+
+/// `path` relative to `base_dir`, if it is inside it; a relative `path` is
+/// taken as relative to `base_dir`. Symbolic links in the directories are
+/// resolved if needed: on macOS, `/tmp/project/a.py` is in
+/// `/private/tmp/project`.
+fn path_in(base_dir: &Path, path: &Path) -> Option<PathBuf> {
+    let path = base_dir.join(path);
+    let inside = |relative: &Path| {
+        relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    };
+    if let Ok(relative) = path.strip_prefix(base_dir)
+        && inside(relative)
+    {
+        return Some(relative.to_path_buf());
+    }
+    let base_dir = base_dir.canonicalize().ok()?;
+    let resolved = path.parent()?.canonicalize().ok()?.join(path.file_name()?);
+    let relative = resolved.strip_prefix(&base_dir).ok()?;
+    inside(relative).then(|| relative.to_path_buf())
+}
+
 #[derive(Debug)]
 pub struct BootstrapReport {
     pub files_indexed: usize,
@@ -61,6 +128,24 @@ struct ParsedCodeFile {
     entities: Vec<treesitter::CodeEntity>,
     references: Vec<treesitter::CodeReference>,
     imports: Vec<String>,
+}
+
+impl ParsedCodeFile {
+    /// Parse the source code of the file at project-relative `path`.
+    fn parse(path: &str, code: &str) -> Self {
+        let (entities, references) = treesitter::parse_file(code, path);
+        let imports = entities
+            .iter()
+            .filter(|entity| entity.entity_type == "Import")
+            .map(|entity| entity.name.clone())
+            .collect();
+        ParsedCodeFile {
+            path: path.to_string(),
+            entities,
+            references,
+            imports,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -94,76 +179,26 @@ fn insert_lookup_index(index: &mut HashMap<String, Vec<usize>>, key: String, can
 }
 
 fn collect_parsed_code_files(base_dir: &Path) -> Vec<ParsedCodeFile> {
-    let supported_extensions = ["rs", "py", "ts", "tsx", "js", "jsx", "go", "java", "cs"];
     let mut parsed_files = Vec::new();
-
-    for entry in ignore::WalkBuilder::new(base_dir).hidden(false).build() {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+    for entry in project_walk(base_dir).build().flatten() {
         let path = entry.path();
         if !path.is_file() {
             continue;
         }
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if !supported_extensions.contains(&ext) {
-            continue;
-        }
         let relative_path = path.strip_prefix(base_dir).unwrap_or(path);
         let raw_path = relative_path.to_string_lossy().to_string();
-        if is_dependency_path(&raw_path) {
+        if !is_source_path(&raw_path) {
             continue;
         }
-        let code = match std::fs::read_to_string(path) {
-            Ok(code) => code,
-            Err(_) => continue,
+        let Ok(code) = std::fs::read_to_string(path) else {
+            continue;
         };
-        let path_str = normalize_code_path(&raw_path);
-        let (entities, references) = treesitter::parse_file(&code, &path_str);
-        let imports = entities
-            .iter()
-            .filter(|entity| entity.entity_type == "Import")
-            .map(|entity| entity.name.clone())
-            .collect();
-        parsed_files.push(ParsedCodeFile {
-            path: path_str,
-            entities,
-            references,
-            imports,
-        });
+        parsed_files.push(ParsedCodeFile::parse(
+            &normalize_code_path(&raw_path),
+            &code,
+        ));
     }
-
     parsed_files
-}
-
-fn build_unique_global_lookup(
-    entities_by_lookup: &HashMap<String, Vec<usize>>,
-    indexed_entities: &[IndexedEntity],
-) -> HashMap<String, usize> {
-    let mut unique = HashMap::new();
-    for (key, candidates) in entities_by_lookup {
-        let mut matched_idx: Option<usize> = None;
-        let mut ambiguous = false;
-        for candidate_idx in candidates {
-            let candidate = &indexed_entities[*candidate_idx];
-            if candidate.node_type == "Import" || candidate.node_type == "File" {
-                continue;
-            }
-            if let Some(existing_idx) = matched_idx {
-                if indexed_entities[existing_idx].id != candidate.id {
-                    ambiguous = true;
-                    break;
-                }
-            } else {
-                matched_idx = Some(*candidate_idx);
-            }
-        }
-        if !ambiguous && let Some(candidate_idx) = matched_idx {
-            unique.insert(key.clone(), candidate_idx);
-        }
-    }
-    unique
 }
 
 /// Index the code under the current directory. See [`bootstrap_code_at`].
@@ -182,59 +217,169 @@ pub fn bootstrap_code_at(kg: &mut KnowledgeGraph, base_dir: &Path) -> (usize, us
 
 fn index_code(kg: &mut KnowledgeGraph, base_dir: &Path) -> (usize, usize) {
     let parsed_files = collect_parsed_code_files(base_dir);
-    let all_files: HashSet<String> = parsed_files.iter().map(|file| file.path.clone()).collect();
+    let files: HashSet<String> = parsed_files.iter().map(|file| file.path.clone()).collect();
+    let file_order = parsed_files.iter().map(|file| file.path.as_str());
+    let packages = package_entry_points(base_dir, file_order, &files);
 
     // Pass 1: every definition, so that references can point anywhere.
     let defs = add_definitions(kg, &parsed_files);
+    let project = Project {
+        files,
+        packages,
+        defs,
+    };
 
     // Pass 2: resolve references, from the closest scope outwards.
-    let package_map = package_entry_points(base_dir, &parsed_files, &all_files);
-    let import_map = build_import_map(&parsed_files, &package_map, &all_files);
+    let import_map = build_import_map(&parsed_files, &project);
     let transitive_import_map = transitive_imports(&import_map);
-    let unique_global_lookup = build_unique_global_lookup(&defs.by_lookup, &defs.entities);
-
     for parsed_file in &parsed_files {
         let file = parsed_file.path.as_str();
         let file_node_id = add_file_node(kg, file);
         if file_node_id == 0 {
             continue;
         }
-
-        for imp in &parsed_file.imports {
-            for target_id in wildcard_import_targets(imp, file, &package_map, &all_files, &defs) {
-                add_reference_edge(kg, file_node_id, target_id, "uses_type", file);
-            }
-        }
-
         let imports = import_map.get(file);
         let transitive = transitive_import_map.get(file);
-        for reference in &parsed_file.references {
-            let target = resolve_reference(
-                &reference.target_name,
-                file,
-                imports,
-                transitive,
-                &defs,
-                &unique_global_lookup,
-            );
-            if let Some(target_idx) = target {
-                let relation = reference.ref_type.relation_type();
-                add_reference_edge(
-                    kg,
-                    file_node_id,
-                    defs.entities[target_idx].id,
-                    relation,
-                    file,
-                );
-            }
-        }
+        project.add_reference_edges(kg, parsed_file, file_node_id, imports, transitive);
     }
 
     let entities = parsed_files.iter().map(|file| file.entities.len()).sum();
     (parsed_files.len(), entities)
 }
 
+/// Index one source file again after it changed, the way
+/// [`bootstrap_code_at`] indexes it, resolving its references against the
+/// rest of the graph. `chartcode reindex` runs this after every edit.
+///
+/// `file` is the project-relative path that [`indexed_source_path`]
+/// returns, and `source` its new content. The file's definitions and its
+/// outgoing reference edges are replaced. A definition that is still there
+/// keeps its node, so references to it from other files and links from
+/// recorded facts stay (see [`KnowledgeGraph::replace_file_nodes`]).
+/// References from other files are not resolved again: a name the edit
+/// adds is linked from another file once that file is indexed again.
+///
+/// Returns the number of entities parsed from the file.
+pub fn reindex_file(kg: &mut KnowledgeGraph, base_dir: &Path, file: &str, source: &str) -> usize {
+    let parsed = ParsedCodeFile::parse(file, source);
+    let mut nodes: Vec<Node> = parsed
+        .entities
+        .iter()
+        .map(|entity| code_node(entity, file))
+        .collect();
+    nodes.push(file_node(file));
+    let mut ids = kg.replace_file_nodes(file, nodes);
+    let Some(file_node_id) = ids.pop().flatten() else {
+        return parsed.entities.len();
+    };
+    let entity_ids: Vec<NodeId> = ids.into_iter().flatten().collect();
+
+    let project = Project::from_graph(kg, base_dir, file, &entity_ids);
+    let imports = project.resolve_imports(file, &parsed.imports);
+    // Files one re-export away, as `transitive_imports` finds them.
+    let imports_of = recorded_imports(kg, &imports);
+    let transitive: HashSet<String> = imports
+        .iter()
+        .flat_map(|imported| {
+            let statements = imports_of.get(imported).map(Vec::as_slice);
+            project.resolve_imports(imported, statements.unwrap_or_default())
+        })
+        .collect();
+    project.add_reference_edges(kg, &parsed, file_node_id, Some(&imports), Some(&transitive));
+    parsed.entities.len()
+}
+
+/// What the references of a file are resolved against.
+struct Project {
+    /// Every indexed source file, by project-relative path.
+    files: HashSet<String>,
+    /// Entry files of the JavaScript/TypeScript packages, by package name.
+    packages: HashMap<String, String>,
+    defs: Definitions,
+}
+
+impl Project {
+    /// The project as the graph records it: its source files, the
+    /// packages they belong to (read from `base_dir`) and its definitions,
+    /// with those of `file` in `file_ids` order.
+    fn from_graph(kg: &KnowledgeGraph, base_dir: &Path, file: &str, file_ids: &[NodeId]) -> Self {
+        // In the order `init` added them, which decides between two
+        // packages with the same name, as it does for `init`.
+        let mut file_nodes = kg.nodes_by_type("File");
+        file_nodes.sort_unstable_by_key(|node| node.id);
+        let file_order: Vec<&str> = file_nodes
+            .iter()
+            .filter_map(|node| match &node.source {
+                Source::CodeAnalysis { file } => Some(file.as_str()),
+                _ => None,
+            })
+            .collect();
+        let files: HashSet<String> = file_order.iter().map(|path| path.to_string()).collect();
+        let packages = package_entry_points(base_dir, file_order, &files);
+        Project {
+            files,
+            packages,
+            defs: Definitions::from_graph(kg, file, file_ids),
+        }
+    }
+
+    /// The project files that the import statements of `file` load.
+    fn resolve_imports(&self, file: &str, imports: &[String]) -> HashSet<String> {
+        let mut imported_files = HashSet::new();
+        for imp in imports {
+            // "from models import User" -> "models", "./models" stays as is,
+            // "use crate::model::Node" -> "model"
+            let module_name = extract_module_from_import(imp);
+            // Monorepo package names: @trpc/server -> packages/server/src/index.ts
+            if let Some(package_file) = self.packages.get(&module_name) {
+                imported_files.insert(package_file.clone());
+            }
+            if let Some(resolved) = resolve_import_to_file(&module_name, file, &self.files) {
+                imported_files.extend(imported_submodules(imp, &resolved, &self.files));
+                imported_files.insert(resolved);
+            }
+        }
+        imported_files
+    }
+
+    /// Add the reference edges of a parsed file, from its file node: to the
+    /// public definitions of the modules it imports with `*`, and to the
+    /// definition each reference resolves to (see [`resolve_reference`]).
+    fn add_reference_edges(
+        &self,
+        kg: &mut KnowledgeGraph,
+        parsed_file: &ParsedCodeFile,
+        file_node_id: NodeId,
+        imports: Option<&HashSet<String>>,
+        transitive: Option<&HashSet<String>>,
+    ) {
+        let file = parsed_file.path.as_str();
+        for imp in &parsed_file.imports {
+            for target_id in
+                wildcard_import_targets(imp, file, &self.packages, &self.files, &self.defs)
+            {
+                add_reference_edge(kg, file_node_id, target_id, "uses_type", file);
+            }
+        }
+        for reference in &parsed_file.references {
+            let target = resolve_reference(
+                &reference.target_name,
+                file,
+                imports,
+                transitive,
+                &self.defs,
+            );
+            if let Some(target_idx) = target {
+                let relation = reference.ref_type.relation_type();
+                let target_id = self.defs.entities[target_idx].id;
+                add_reference_edge(kg, file_node_id, target_id, relation, file);
+            }
+        }
+    }
+}
+
 /// Definitions added to the graph, indexed for reference resolution.
+#[derive(Default)]
 struct Definitions {
     entities: Vec<IndexedEntity>,
     /// File path -> indexes into `entities`.
@@ -244,6 +389,50 @@ struct Definitions {
 }
 
 impl Definitions {
+    /// The code definitions in the graph, in the order [`add_definitions`]
+    /// indexes them, except that those of `file` come last, in `file_ids`
+    /// order: only their order among themselves matters for the references
+    /// of `file`.
+    fn from_graph(kg: &KnowledgeGraph, file: &str, file_ids: &[NodeId]) -> Self {
+        let mut others: Vec<(&Node, &str)> = kg
+            .all_nodes()
+            .filter_map(|node| match &node.source {
+                Source::CodeAnalysis { file: path } if path != file => Some((node, path.as_str())),
+                _ => None,
+            })
+            .collect();
+        others.sort_unstable_by_key(|(node, _)| node.id);
+        let in_file = file_ids.iter().filter_map(|&id| kg.get_node(id));
+
+        let mut defs = Definitions::default();
+        for (node, path) in others.into_iter().chain(in_file.map(|node| (node, file))) {
+            defs.add(node.id, &node.name, &node.node_type, path);
+        }
+        defs
+    }
+
+    /// Index a definition under its full and short name. Imports and file
+    /// nodes are not candidates for reference resolution.
+    fn add(&mut self, id: NodeId, name: &str, node_type: &str, file: &str) {
+        if node_type == "Import" || node_type == "File" {
+            return;
+        }
+        let candidate_idx = self.entities.len();
+        self.entities.push(IndexedEntity {
+            id,
+            name: name.to_string(),
+            node_type: node_type.to_string(),
+            file: file.to_string(),
+        });
+        self.by_file
+            .entry(file.to_string())
+            .or_default()
+            .push(candidate_idx);
+        for key in entity_lookup_keys(name) {
+            insert_lookup_index(&mut self.by_lookup, key, candidate_idx);
+        }
+    }
+
     /// First of `candidates` defined in a file that `in_scope` accepts.
     fn find(&self, candidates: &[usize], in_scope: impl Fn(&str) -> bool) -> Option<usize> {
         candidates.iter().copied().find(|&idx| {
@@ -251,57 +440,55 @@ impl Definitions {
             entity.node_type != "File" && entity.node_type != "Import" && in_scope(&entity.file)
         })
     }
+
+    /// The first of `candidates`, if they are all the same definition: the
+    /// name is defined exactly once in the project.
+    fn unique(&self, candidates: &[usize]) -> Option<usize> {
+        let mut definitions = candidates.iter().copied().filter(|&idx| {
+            let entity = &self.entities[idx];
+            entity.node_type != "File" && entity.node_type != "Import"
+        });
+        let first = definitions.next()?;
+        let id = self.entities[first].id;
+        definitions
+            .all(|idx| self.entities[idx].id == id)
+            .then_some(first)
+    }
 }
 
 /// Add every parsed entity as a node. Imports become nodes too, but are not
 /// candidates for reference resolution.
 fn add_definitions(kg: &mut KnowledgeGraph, parsed_files: &[ParsedCodeFile]) -> Definitions {
-    let mut defs = Definitions {
-        entities: Vec::new(),
-        by_file: HashMap::new(),
-        by_lookup: HashMap::new(),
-    };
+    let mut defs = Definitions::default();
     for parsed_file in parsed_files {
+        let file = parsed_file.path.as_str();
         for entity in &parsed_file.entities {
-            let mut node = Node::new(
-                0,
-                entity.name.clone(),
-                entity.entity_type.clone(),
-                entity.definition.clone(),
-                1.0,
-                Source::CodeAnalysis {
-                    file: parsed_file.path.clone(),
-                },
-            );
-            node.tier = ImportanceTier::Minor;
-            let Ok(node_id) = kg.add_node(node) else {
-                continue;
-            };
-            if entity.entity_type == "Import" {
-                continue;
-            }
-
-            let candidate_idx = defs.entities.len();
-            defs.entities.push(IndexedEntity {
-                id: node_id,
-                name: entity.name.clone(),
-                node_type: entity.entity_type.clone(),
-                file: parsed_file.path.clone(),
-            });
-            defs.by_file
-                .entry(parsed_file.path.clone())
-                .or_default()
-                .push(candidate_idx);
-            for key in entity_lookup_keys(&entity.name) {
-                insert_lookup_index(&mut defs.by_lookup, key, candidate_idx);
+            if let Ok(node_id) = kg.add_node(code_node(entity, file)) {
+                defs.add(node_id, &entity.name, &entity.entity_type, file);
             }
         }
     }
     defs
 }
 
-/// Add the node that stands for a source file. Returns its id, or 0.
-fn add_file_node(kg: &mut KnowledgeGraph, path: &str) -> u64 {
+/// The node for a definition parsed from the source file at `path`.
+fn code_node(entity: &treesitter::CodeEntity, path: &str) -> Node {
+    let mut node = Node::new(
+        0,
+        entity.name.clone(),
+        entity.entity_type.clone(),
+        entity.definition.clone(),
+        1.0,
+        Source::CodeAnalysis {
+            file: path.to_string(),
+        },
+    );
+    node.tier = ImportanceTier::Minor;
+    node
+}
+
+/// The node that stands for the source file at `path`.
+fn file_node(path: &str) -> Node {
     let mut node = Node::new(
         0,
         path.to_string(),
@@ -313,7 +500,28 @@ fn add_file_node(kg: &mut KnowledgeGraph, path: &str) -> u64 {
         },
     );
     node.tier = ImportanceTier::Minor;
-    kg.add_node(node).unwrap_or(0)
+    node
+}
+
+/// Add the node that stands for a source file. Returns its id, or 0.
+fn add_file_node(kg: &mut KnowledgeGraph, path: &str) -> u64 {
+    kg.add_node(file_node(path)).unwrap_or(0)
+}
+
+/// The import statements the graph records for each of `files`.
+fn recorded_imports(kg: &KnowledgeGraph, files: &HashSet<String>) -> HashMap<String, Vec<String>> {
+    let mut imports: HashMap<String, Vec<String>> = HashMap::new();
+    for node in kg.nodes_by_type("Import") {
+        if let Source::CodeAnalysis { file } = &node.source
+            && files.contains(file)
+        {
+            imports
+                .entry(file.clone())
+                .or_default()
+                .push(node.name.clone());
+        }
+    }
+    imports
 }
 
 fn add_reference_edge(kg: &mut KnowledgeGraph, from: u64, to: u64, relation: &str, file: &str) {
@@ -346,7 +554,6 @@ fn resolve_reference(
     imports: Option<&HashSet<String>>,
     transitive_imports: Option<&HashSet<String>>,
     defs: &Definitions,
-    unique_global_lookup: &HashMap<String, usize>,
 ) -> Option<usize> {
     let candidates = defs.by_lookup.get(target_name)?;
     let defined_in = |files: Option<&HashSet<String>>| {
@@ -358,7 +565,7 @@ fn resolve_reference(
         .or_else(|| defined_in(transitive_imports))
         .or_else(|| {
             if target_name.len() >= 4 {
-                unique_global_lookup.get(target_name).copied()
+                defs.unique(candidates)
             } else {
                 None
             }
@@ -405,27 +612,11 @@ fn wildcard_import_targets(
 /// For each file, the project files its imports resolve to.
 fn build_import_map(
     parsed_files: &[ParsedCodeFile],
-    package_map: &HashMap<String, String>,
-    all_files: &HashSet<String>,
+    project: &Project,
 ) -> HashMap<String, HashSet<String>> {
     let mut import_map = HashMap::new();
     for parsed_file in parsed_files {
-        let mut imported_files = HashSet::new();
-        for imp in &parsed_file.imports {
-            // "from models import User" -> "models", "./models" stays as is,
-            // "use crate::model::Node" -> "model"
-            let module_name = extract_module_from_import(imp);
-            // Monorepo package names: @trpc/server -> packages/server/src/index.ts
-            if let Some(package_file) = package_map.get(&module_name) {
-                imported_files.insert(package_file.clone());
-            }
-            if let Some(resolved) =
-                resolve_import_to_file(&module_name, &parsed_file.path, all_files)
-            {
-                imported_files.extend(imported_submodules(imp, &resolved, all_files));
-                imported_files.insert(resolved);
-            }
-        }
+        let imported_files = project.resolve_imports(&parsed_file.path, &parsed_file.imports);
         if !imported_files.is_empty() {
             import_map.insert(parsed_file.path.clone(), imported_files);
         }
@@ -499,16 +690,16 @@ fn transitive_imports(
 
 /// Entry files of the JavaScript/TypeScript packages in the project, keyed
 /// by package name (and `name/subpath` for subpath exports), read from the
-/// `package.json` files in the directories that contain code.
-fn package_entry_points(
+/// `package.json` files in the directories of `files`, in order.
+fn package_entry_points<'a>(
     base_dir: &Path,
-    parsed_files: &[ParsedCodeFile],
+    files: impl IntoIterator<Item = &'a str>,
     all_files: &HashSet<String>,
 ) -> HashMap<String, String> {
     let mut entry_points = HashMap::new();
     let mut checked_dirs: HashSet<String> = HashSet::new();
-    for parsed_file in parsed_files {
-        let mut dir = Path::new(&parsed_file.path).parent();
+    for file in files {
+        let mut dir = Path::new(file).parent();
         while let Some(d) = dir {
             let package_dir = normalize_code_path(&d.to_string_lossy());
             if !checked_dirs.insert(package_dir.clone()) {
@@ -953,53 +1144,322 @@ class OwnerController {
         );
     }
 
+    /// Write each `(path, content)` of `files` under `dir`.
+    fn write_files(dir: &Path, files: &[(&str, &str)]) {
+        for (path, content) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+    }
+
+    /// The id of the definition `name` in `file`.
+    fn node_in(kg: &KnowledgeGraph, name: &str, file: &str) -> Option<NodeId> {
+        kg.all_nodes()
+            .find(|n| {
+                n.name == name && matches!(&n.source, Source::CodeAnalysis { file: f } if f == file)
+            })
+            .map(|n| n.id)
+    }
+
+    /// Files with a reference to the definition `name` in `file`.
+    fn referencing_files(kg: &KnowledgeGraph, name: &str, file: &str) -> Vec<String> {
+        let id = node_in(kg, name, file).unwrap_or_else(|| panic!("no {name} in {file}"));
+        let mut files: Vec<String> = kg
+            .references_to(id)
+            .into_iter()
+            .map(|r| r.source_file)
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    /// A graph without its node ids, to compare two graphs: every node as
+    /// `file type name: definition`, and every edge between two of them.
+    fn without_ids(kg: &KnowledgeGraph) -> (Vec<String>, Vec<String>) {
+        let describe = |id: NodeId| {
+            let node = kg.get_node(id).unwrap();
+            let file = match &node.source {
+                Source::CodeAnalysis { file } => file.as_str(),
+                _ => "-",
+            };
+            format!(
+                "{file} {} {}: {}",
+                node.node_type, node.name, node.definition
+            )
+        };
+        let mut nodes: Vec<String> = kg.all_nodes().map(|node| describe(node.id)).collect();
+        let mut edges: Vec<String> = kg
+            .edges
+            .iter()
+            .map(|e| {
+                format!(
+                    "{} -{}-> {}",
+                    describe(e.from),
+                    e.relation_type,
+                    describe(e.to)
+                )
+            })
+            .collect();
+        nodes.sort();
+        edges.sort();
+        (nodes, edges)
+    }
+
+    /// The graph `chartcode init` builds for the project in `dir` now.
+    fn indexed_from_scratch(dir: &Path) -> KnowledgeGraph {
+        let mut kg = KnowledgeGraph::new();
+        bootstrap_code_at(&mut kg, dir);
+        kg
+    }
+
     #[test]
     fn test_bootstrap_resolves_monorepo_package_imports() {
         let dir = tempdir().unwrap();
-        let write = |path: &str, content: &str| {
-            let path = dir.path().join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, content).unwrap();
-        };
-        write(
-            "packages/lib/package.json",
-            r#"{"name": "@acme/lib", "main": "dist/index.js"}"#,
-        );
-        write("packages/lib/src/index.ts", "export function shared() {}\n");
-        // A second `shared`, so that only the import can pick the right one.
-        write(
-            "packages/other/src/shared.ts",
-            "export function shared() {}\n",
-        );
-        write(
-            "packages/app/src/main.ts",
-            "import { shared } from '@acme/lib';\nshared();\n",
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "packages/lib/package.json",
+                    r#"{"name": "@acme/lib", "main": "dist/index.js"}"#,
+                ),
+                ("packages/lib/src/index.ts", "export function shared() {}\n"),
+                // A second `shared`, so that only the import can pick the right one.
+                (
+                    "packages/other/src/shared.ts",
+                    "export function shared() {}\n",
+                ),
+                (
+                    "packages/app/src/main.ts",
+                    "import { shared } from '@acme/lib';\nshared();\n",
+                ),
+            ],
         );
 
-        let mut kg = KnowledgeGraph::new();
-        bootstrap_code_at(&mut kg, dir.path());
+        let kg = indexed_from_scratch(dir.path());
 
-        let referencing_files = |file: &str| -> Vec<String> {
-            let node = kg
-                .all_nodes()
-                .find(|n| {
-                    n.name == "shared"
-                        && matches!(&n.source, Source::CodeAnalysis { file: f } if f == file)
-                })
-                .unwrap();
-            let mut files: Vec<String> = kg
-                .references_to(node.id)
-                .into_iter()
-                .map(|r| r.source_file)
-                .collect();
-            files.dedup();
-            files
-        };
         assert_eq!(
-            referencing_files("packages/lib/src/index.ts"),
+            referencing_files(&kg, "shared", "packages/lib/src/index.ts"),
             ["packages/app/src/main.ts"]
         );
-        assert!(referencing_files("packages/other/src/shared.ts").is_empty());
+        assert!(referencing_files(&kg, "shared", "packages/other/src/shared.ts").is_empty());
+    }
+
+    const MODELS_PY: &str = "\
+class User:
+    def __init__(self, email: str, password_hash: str):
+        self.email = email
+        self.password_hash = password_hash
+
+
+def make_user(email: str) -> User:
+    return User(email=email, password_hash=\"\")
+";
+
+    const AUTH_PY: &str = "\
+from app.models import User, make_user
+
+
+def register(email: str) -> User:
+    return make_user(email)
+
+
+def check_password(user: User, password: str) -> bool:
+    return user.password_hash == password
+";
+
+    #[test]
+    fn test_reindex_python_edit() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[("app/models.py", MODELS_PY), ("app/auth.py", AUTH_PY)],
+        );
+        let mut kg = indexed_from_scratch(dir.path());
+        let user = node_in(&kg, "User", "app/models.py").unwrap();
+        assert_eq!(
+            referencing_files(&kg, "make_user", "app/models.py"),
+            ["app/auth.py"]
+        );
+
+        // Rename `make_user` and give `User` a new field.
+        let models = MODELS_PY
+            .replace("make_user", "create_user")
+            .replace("password_hash: str)", "password_hash: str, admin: bool)");
+        write_files(dir.path(), &[("app/models.py", &models)]);
+        reindex_file(&mut kg, dir.path(), "app/models.py", &models);
+
+        assert!(node_in(&kg, "make_user", "app/models.py").is_none());
+        assert!(node_in(&kg, "create_user", "app/models.py").is_some());
+        assert!(node_in(&kg, "User.admin", "app/models.py").is_some());
+        // `User` keeps its node, and auth.py's references to it and to
+        // its fields stay.
+        assert_eq!(node_in(&kg, "User", "app/models.py"), Some(user));
+        assert_eq!(kg.nodes_by_type("Struct").len(), 1);
+        for name in ["User", "User.password_hash"] {
+            assert_eq!(
+                referencing_files(&kg, name, "app/models.py"),
+                ["app/auth.py", "app/models.py"]
+            );
+        }
+        // The same graph as indexing the edited project from scratch.
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
+        );
+
+        // auth.py follows the rename.
+        let auth = AUTH_PY.replace("make_user", "create_user");
+        write_files(dir.path(), &[("app/auth.py", &auth)]);
+        reindex_file(&mut kg, dir.path(), "app/auth.py", &auth);
+
+        assert_eq!(
+            referencing_files(&kg, "create_user", "app/models.py"),
+            ["app/auth.py"]
+        );
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
+        );
+    }
+
+    const LIB_INDEX_TS: &str = "\
+import { Client } from './client';
+export { Client };
+export function shared(): string { return 'lib'; }
+export function version(): string { return '1'; }
+";
+
+    const MAIN_TS: &str = "\
+import { shared, version, Client } from '@acme/lib';
+shared();
+version();
+";
+
+    #[test]
+    fn test_reindex_typescript_edit() {
+        let dir = tempdir().unwrap();
+        // `shared`, `Client` and `connect` are also defined in another
+        // package, so main.ts can only reach the right ones through its
+        // imports: `shared` directly, `Client` through index.ts.
+        let client = "export class Client {\n  connect(): void {}\n}\n";
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "packages/lib/package.json",
+                    r#"{"name": "@acme/lib", "main": "dist/index.js"}"#,
+                ),
+                ("packages/lib/src/index.ts", LIB_INDEX_TS),
+                ("packages/lib/src/client.ts", client),
+                ("packages/other/src/client.ts", client),
+                (
+                    "packages/other/src/shared.ts",
+                    "export function shared(): string { return 'other'; }\n",
+                ),
+                ("packages/app/src/main.ts", MAIN_TS),
+            ],
+        );
+        let mut kg = indexed_from_scratch(dir.path());
+        let version = node_in(&kg, "version", "packages/lib/src/index.ts").unwrap();
+        let (lib, other, main) = (
+            "packages/lib/src/client.ts",
+            "packages/other/src/client.ts",
+            "packages/app/src/main.ts",
+        );
+
+        // main.ts starts using the client.
+        let edited_main = format!("{MAIN_TS}new Client().connect();\n");
+        write_files(dir.path(), &[(main, &edited_main)]);
+        reindex_file(&mut kg, dir.path(), main, &edited_main);
+
+        for name in ["Client", "connect"] {
+            assert!(referencing_files(&kg, name, lib).contains(&main.to_string()));
+            assert!(!referencing_files(&kg, name, other).contains(&main.to_string()));
+        }
+        assert_eq!(
+            referencing_files(&kg, "shared", "packages/lib/src/index.ts"),
+            [main]
+        );
+        assert!(referencing_files(&kg, "shared", "packages/other/src/shared.ts").is_empty());
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
+        );
+
+        // The library renames `shared`.
+        let index = LIB_INDEX_TS.replace("shared", "sharedValue");
+        write_files(dir.path(), &[("packages/lib/src/index.ts", &index)]);
+        reindex_file(&mut kg, dir.path(), "packages/lib/src/index.ts", &index);
+
+        assert!(node_in(&kg, "shared", "packages/lib/src/index.ts").is_none());
+        assert!(node_in(&kg, "sharedValue", "packages/lib/src/index.ts").is_some());
+        // `version` keeps its node and main.ts's reference to it.
+        assert_eq!(
+            node_in(&kg, "version", "packages/lib/src/index.ts"),
+            Some(version)
+        );
+        assert_eq!(
+            referencing_files(&kg, "version", "packages/lib/src/index.ts"),
+            [main]
+        );
+
+        // main.ts follows the rename.
+        let renamed_main = edited_main.replace("shared", "sharedValue");
+        write_files(dir.path(), &[(main, &renamed_main)]);
+        reindex_file(&mut kg, dir.path(), main, &renamed_main);
+
+        assert_eq!(
+            referencing_files(&kg, "sharedValue", "packages/lib/src/index.ts"),
+            [main]
+        );
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
+        );
+    }
+
+    #[test]
+    fn test_indexed_source_path() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("project");
+        write_files(
+            dir.path(),
+            &[
+                ("outside.py", ""),
+                ("project/app/models.py", ""),
+                ("project/README.md", ""),
+                ("project/node_modules/lib/index.js", ""),
+                ("project/generated/api.py", ""),
+                ("project/.ignore", "generated/\n"),
+            ],
+        );
+        let indexed = |path: &Path| indexed_source_path(&root, path);
+        let models = Some("app/models.py".to_string());
+
+        assert_eq!(indexed(Path::new("app/models.py")), models);
+        assert_eq!(indexed(Path::new("./app/models.py")), models);
+        assert_eq!(indexed(&root.join("app/models.py")), models);
+        assert_eq!(indexed(&root.join("app/../app/models.py")), models);
+        // A path through a symbolic link, like /tmp and /private/tmp on macOS.
+        let canonical_root = root.canonicalize().unwrap();
+        assert_eq!(indexed(&canonical_root.join("app/models.py")), models);
+        assert_eq!(
+            indexed_source_path(&canonical_root, &root.join("app/models.py")),
+            models
+        );
+
+        for skipped in [
+            "app/missing.py",
+            "README.md",
+            "node_modules/lib/index.js",
+            "generated/api.py",
+            "../outside.py",
+        ] {
+            assert_eq!(indexed(Path::new(skipped)), None, "{skipped}");
+        }
+        assert_eq!(indexed(&dir.path().join("outside.py")), None);
     }
 
     #[test]

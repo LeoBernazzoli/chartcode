@@ -613,9 +613,20 @@ mod tests {
                 ("src/b.rs", "fn b() { chunk_text(\"y\"); }"),
                 ("src/c.rs", "fn c() { chunk_text(\"z\"); }"),
             ]);
-            // What the PostToolUse hook does after an edit: the file is
-            // parsed again under its absolute path, duplicating `chunk_text`.
-            kg.reindex_file("/repo/src/chunker.rs", "pub fn chunk_text(t: &str) {}");
+            // A second `chunk_text` in the edited file, without references,
+            // like those an earlier PostToolUse hook recorded under the
+            // file's absolute path.
+            kg.add_node(Node::new(
+                0,
+                "chunk_text".into(),
+                "Function".into(),
+                "pub fn chunk_text(t: &str) {}".into(),
+                1.0,
+                Source::CodeAnalysis {
+                    file: "/repo/src/chunker.rs".into(),
+                },
+            ))
+            .unwrap();
 
             let output = impact_for_edit(&kg, &edit("/repo/src/chunker.rs", "pub fn chunk_text"));
             assert_eq!(
