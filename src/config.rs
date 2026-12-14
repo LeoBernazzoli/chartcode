@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::path::Path;
 
 #[derive(Debug, Deserialize)]
-pub struct GraphocodeConfig {
+pub struct Config {
     #[serde(default)]
     pub sources: SourcesConfig,
     #[serde(default)]
@@ -81,7 +81,7 @@ fn default_snapshot_every() -> u64 {
     20
 }
 
-impl Default for GraphocodeConfig {
+impl Default for Config {
     fn default() -> Self {
         Self {
             sources: SourcesConfig::default(),
@@ -131,12 +131,12 @@ impl Default for ImpactConfig {
 }
 
 /// Load config from file, or return defaults if file doesn't exist.
-pub fn load_config(path: &Path) -> GraphocodeConfig {
+pub fn load_config(path: &Path) -> Config {
     if path.exists() {
         let content = std::fs::read_to_string(path).unwrap_or_default();
         toml::from_str(&content).unwrap_or_default()
     } else {
-        GraphocodeConfig::default()
+        Config::default()
     }
 }
 
@@ -165,7 +165,7 @@ model = "sonnet"
 enabled = false
 depth = 3
 "#;
-        let config: GraphocodeConfig = toml::from_str(toml_str).unwrap();
+        let config: Config = toml::from_str(toml_str).unwrap();
         assert_eq!(config.sources.code, vec!["src/**/*.rs", "lib/**/*.rs"]);
         assert!(config.sources.conversations);
         assert_eq!(config.sources.documents, vec!["docs/spec.md"]);
@@ -180,7 +180,7 @@ depth = 3
 
     #[test]
     fn test_default_config() {
-        let config = GraphocodeConfig::default();
+        let config = Config::default();
         assert!(config.sources.code.contains(&"**/*.rs".to_string()));
         assert!(config.sources.code.contains(&"**/*.py".to_string()));
         assert!(config.sources.conversations);
@@ -198,7 +198,7 @@ depth = 3
 [sources]
 code = ["**/*.py"]
 "#;
-        let config: GraphocodeConfig = toml::from_str(toml_str).unwrap();
+        let config: Config = toml::from_str(toml_str).unwrap();
         assert_eq!(config.sources.code, vec!["**/*.py"]);
         // Everything else should be defaults
         assert!(config.sources.conversations);
@@ -213,7 +213,7 @@ code = ["**/*.py"]
 
     #[test]
     fn test_empty_config_file() {
-        let config: GraphocodeConfig = toml::from_str("").unwrap();
+        let config: Config = toml::from_str("").unwrap();
         assert!(config.sources.code.contains(&"**/*.rs".to_string()));
         assert!(config.sources.code.contains(&"**/*.py".to_string())); // defaults
     }

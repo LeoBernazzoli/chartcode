@@ -1,5 +1,5 @@
 use crate::KnowledgeGraph;
-use crate::config::GraphocodeConfig;
+use crate::config::Config;
 use crate::impact::reference_files_for_entity;
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
@@ -205,7 +205,7 @@ pub fn run_benchmark_suite(
         };
 
         if !graph_cache.contains_key(&repo.name) {
-            let mut config = GraphocodeConfig::default();
+            let mut config = Config::default();
             config.sources.conversations = false;
             config.sources.documents.clear();
 

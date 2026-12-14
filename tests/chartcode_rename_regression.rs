@@ -1,4 +1,4 @@
-use autoclaw::graph::KnowledgeGraph;
+use chartcode::graph::KnowledgeGraph;
 use std::fs;
 use std::path::PathBuf;
 
@@ -73,7 +73,7 @@ fn generated_rules_reference_chartcode() {
 
     let dir = tempfile::tempdir().unwrap();
     let rules_dir = dir.path().join(".claude").join("rules");
-    autoclaw::sync_rules::sync_rules(&kg, &rules_dir);
+    chartcode::sync_rules::sync_rules(&kg, &rules_dir);
 
     let project_map = fs::read_to_string(rules_dir.join("project-map.md")).unwrap();
     let decisions = fs::read_to_string(rules_dir.join("decisions.md")).unwrap();

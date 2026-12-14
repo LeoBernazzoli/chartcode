@@ -1,4 +1,4 @@
-use autoclaw::{KnowledgeGraph, load_or_create};
+use chartcode::{KnowledgeGraph, load_or_create};
 use std::path::PathBuf;
 
 fn main() {
@@ -37,11 +37,11 @@ fn main() {
 
             // 1. Bootstrap
             let config_path = std::path::Path::new("chartcode.toml");
-            let config = autoclaw::config::load_config(config_path);
+            let config = chartcode::config::load_config(config_path);
             let mut kg = load_kg(&kg_path);
             let project_path = std::env::current_dir().unwrap_or_else(|_| ".".into());
-            let report = autoclaw::bootstrap::bootstrap(&mut kg, &config, &project_path);
-            autoclaw::save(&kg, kg_path.as_path()).unwrap_or_else(|e| {
+            let report = chartcode::bootstrap::bootstrap(&mut kg, &config, &project_path);
+            chartcode::save(&kg, kg_path.as_path()).unwrap_or_else(|e| {
                 eprintln!("Failed to save: {}", e);
                 std::process::exit(1);
             });
@@ -54,7 +54,7 @@ fn main() {
 
             // 2. Sync rules
             let rules_dir = project_path.join(".claude").join("rules");
-            autoclaw::sync_rules::sync_rules(&kg, &rules_dir);
+            chartcode::sync_rules::sync_rules(&kg, &rules_dir);
             let rule_count = std::fs::read_dir(&rules_dir)
                 .map(|d| d.count())
                 .unwrap_or(0);
@@ -147,7 +147,7 @@ fn main() {
                 .map(|s| std::path::PathBuf::from(s))
                 .unwrap_or_else(|| std::env::current_dir().unwrap());
             let rules_dir = project_dir.join(".claude").join("rules");
-            autoclaw::sync_rules::sync_rules(&kg, &rules_dir);
+            chartcode::sync_rules::sync_rules(&kg, &rules_dir);
             eprintln!("Rules synced to {}", rules_dir.display());
         }
         "bootstrap" => {
@@ -158,13 +158,13 @@ fn main() {
                 .map(|s| s.as_str())
                 .unwrap_or("chartcode.toml");
 
-            let config = autoclaw::config::load_config(std::path::Path::new(config_path));
+            let config = chartcode::config::load_config(std::path::Path::new(config_path));
             let mut kg = load_kg(&kg_path);
 
             let project_path = std::env::current_dir().unwrap_or_else(|_| ".".into());
-            let report = autoclaw::bootstrap::bootstrap(&mut kg, &config, &project_path);
+            let report = chartcode::bootstrap::bootstrap(&mut kg, &config, &project_path);
 
-            autoclaw::save(&kg, kg_path.as_path()).unwrap_or_else(|e| {
+            chartcode::save(&kg, kg_path.as_path()).unwrap_or_else(|e| {
                 eprintln!("Failed to save: {}", e);
                 std::process::exit(1);
             });
@@ -202,7 +202,7 @@ fn main() {
                 .and_then(|i| args.get(i + 1))
                 .map(|s| s.as_str());
 
-            let result = autoclaw::accuracy::run_benchmark_suite(
+            let result = chartcode::accuracy::run_benchmark_suite(
                 bench_dir.as_path(),
                 cache_dir.as_path(),
                 case_filter,
@@ -212,7 +212,7 @@ fn main() {
                 std::process::exit(1);
             });
 
-            println!("{}", autoclaw::accuracy::format_benchmark_report(&result));
+            println!("{}", chartcode::accuracy::format_benchmark_report(&result));
         }
         "impact" => {
             if args.len() < 3 {
@@ -227,7 +227,7 @@ fn main() {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1);
             let kg = load_kg(&kg_path);
-            let report = autoclaw::impact::impact_analysis(&kg, entity_name, depth);
+            let report = chartcode::impact::impact_analysis(&kg, entity_name, depth);
             print!("{}", report);
         }
         "build-index" => {
@@ -403,7 +403,7 @@ fn main() {
             };
             let kg = load_kg(&kg_path);
             // V2: output additionalContext JSON
-            let output = autoclaw::impact::impact_from_diff_v2(&kg, &tool_input);
+            let output = chartcode::impact::impact_from_diff_v2(&kg, &tool_input);
             if !output.is_empty() {
                 print!("{}", output);
             }
@@ -420,7 +420,7 @@ fn main() {
             });
             let mut kg = load_kg(&kg_path);
             kg.reindex_file(file_path, &code);
-            autoclaw::save(&kg, kg_path.as_path()).unwrap_or_else(|e| {
+            chartcode::save(&kg, kg_path.as_path()).unwrap_or_else(|e| {
                 eprintln!("Failed to save: {}", e);
                 std::process::exit(1);
             });
@@ -431,23 +431,23 @@ fn main() {
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut input_json)
                 .expect("Failed to read stdin");
 
-            let input: autoclaw::reconcile::ReconcileInput = serde_json::from_str(&input_json)
+            let input: chartcode::reconcile::ReconcileInput = serde_json::from_str(&input_json)
                 .unwrap_or_else(|e| {
                     eprintln!("Invalid JSON input: {}", e);
                     std::process::exit(1);
                 });
 
             let mut kg = load_kg(&kg_path);
-            let mut report = autoclaw::reconcile::reconcile(&mut kg, &input);
+            let mut report = chartcode::reconcile::reconcile(&mut kg, &input);
 
             // Run GC after reconciliation
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_secs();
-            report.gc_removed = autoclaw::reconcile::garbage_collect(&mut kg, 0.05, now);
+            report.gc_removed = chartcode::reconcile::garbage_collect(&mut kg, 0.05, now);
 
-            autoclaw::save(&kg, kg_path.as_path()).unwrap_or_else(|e| {
+            chartcode::save(&kg, kg_path.as_path()).unwrap_or_else(|e| {
                 eprintln!("Failed to save: {}", e);
                 std::process::exit(1);
             });
@@ -483,7 +483,7 @@ fn main() {
 
             let transcript_path = std::path::Path::new(transcript);
             let counter_file = transcript_path.with_extension("tick");
-            let result = autoclaw::tick::tick(
+            let result = chartcode::tick::tick(
                 transcript_path,
                 &counter_file,
                 snapshot_every,
@@ -492,17 +492,17 @@ fn main() {
             );
 
             match result.action {
-                autoclaw::tick::TickAction::None => {
+                chartcode::tick::TickAction::None => {
                     // Silent — no action needed
                     std::process::exit(0);
                 }
-                autoclaw::tick::TickAction::Snapshot => {
+                chartcode::tick::TickAction::Snapshot => {
                     // Run heuristic snapshot on recent transcript entries
                     // For now, just signal success — snapshot integration comes later
                     eprintln!("tick: snapshot triggered (counter reset)");
                     std::process::exit(0);
                 }
-                autoclaw::tick::TickAction::Extract => {
+                chartcode::tick::TickAction::Extract => {
                     // Signal extraction needed — exit 1 triggers extract-and-compact.sh
                     eprintln!(
                         "tick: extraction triggered ({}% context used)",
@@ -533,7 +533,7 @@ fn main() {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(200000);
 
-            match autoclaw::monitor::check_context_usage(
+            match chartcode::monitor::check_context_usage(
                 std::path::Path::new(transcript),
                 threshold,
                 window,
@@ -569,7 +569,7 @@ fn main() {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(300);
             let kg = load_kg(&kg_path);
-            let output = autoclaw::file_context::file_context(&kg, file_path, budget);
+            let output = chartcode::file_context::file_context(&kg, file_path, budget);
             if !output.is_empty() {
                 print!("{}", output);
             }
@@ -587,7 +587,7 @@ fn main() {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(500);
             let kg = load_kg(&kg_path);
-            let output = autoclaw::relevant::find_relevant(&kg, query, budget);
+            let output = chartcode::relevant::find_relevant(&kg, query, budget);
             if output.is_empty() {
                 // No relevant context — silent (hook should not inject noise)
             } else {
@@ -601,7 +601,7 @@ fn main() {
                 .unwrap()
                 .as_secs();
             let kg = load_kg(&kg_path);
-            let output = autoclaw::context::generate_context(&kg, budget, now);
+            let output = chartcode::context::generate_context(&kg, budget, now);
             print!("{}", output);
         }
         "--help" | "-h" | "help" => print_usage(),
@@ -708,8 +708,8 @@ fn cmd_explore(path: &PathBuf, name: &str) {
                 println!("  Connections:");
                 for rel in &result.relations {
                     let dir = match rel.direction {
-                        autoclaw::graph::Direction::Outgoing => "->",
-                        autoclaw::graph::Direction::Incoming => "<-",
+                        chartcode::graph::Direction::Outgoing => "->",
+                        chartcode::graph::Direction::Incoming => "<-",
                     };
                     println!(
                         "    {} [{}] {} (confidence: {:.2})",

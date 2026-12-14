@@ -1,5 +1,5 @@
-use autoclaw::impact::reference_files_for_entity;
-use autoclaw::{Edge, KnowledgeGraph, Node, Source};
+use chartcode::impact::reference_files_for_entity;
+use chartcode::{Edge, KnowledgeGraph, Node, Source};
 use std::collections::BTreeSet;
 
 #[test]

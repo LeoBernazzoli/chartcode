@@ -1,19 +1,19 @@
-use autoclaw::bootstrap;
-use autoclaw::config::{GraphocodeConfig, SourcesConfig};
-use autoclaw::context::generate_context;
-use autoclaw::file_context::file_context;
-use autoclaw::graph::KnowledgeGraph;
-use autoclaw::impact::{impact_analysis, impact_from_diff, impact_from_diff_v2};
-use autoclaw::model::*;
-use autoclaw::reconcile::{
+use chartcode::bootstrap;
+use chartcode::config::{Config, SourcesConfig};
+use chartcode::context::generate_context;
+use chartcode::file_context::file_context;
+use chartcode::graph::KnowledgeGraph;
+use chartcode::impact::{impact_analysis, impact_from_diff, impact_from_diff_v2};
+use chartcode::model::*;
+use chartcode::reconcile::{
     NewFact, PromotionEntry, ReconcileInput, RelationEntry, SupersededEntry, garbage_collect,
     reconcile,
 };
-use autoclaw::relevant::find_relevant;
-use autoclaw::snapshot::extract_heuristic;
-use autoclaw::tier::ImportanceTier;
-use autoclaw::treesitter::parse_rust_code;
-use autoclaw::{load_or_create, save};
+use chartcode::relevant::find_relevant;
+use chartcode::snapshot::extract_heuristic;
+use chartcode::tier::ImportanceTier;
+use chartcode::treesitter::parse_rust_code;
+use chartcode::{load_or_create, save};
 
 /// Full pipeline: bootstrap → context → impact → reconcile → GC → reindex
 #[test]
@@ -26,13 +26,13 @@ fn test_full_pipeline() {
     assert_eq!(kg.stats().node_count, 0);
 
     // 2. Bootstrap code from our own source files
-    let config = GraphocodeConfig {
+    let config = Config {
         sources: SourcesConfig {
             code: vec!["src/tier.rs".into()],
             conversations: false,
             documents: vec![],
         },
-        ..GraphocodeConfig::default()
+        ..Config::default()
     };
     let report = bootstrap::bootstrap(&mut kg, &config, std::path::Path::new("."));
     assert!(report.files_indexed > 0);
@@ -244,7 +244,7 @@ fn test_parse_own_codebase() {
 #[test]
 fn test_bootstrap_full_project() {
     let mut kg = KnowledgeGraph::new();
-    let config = GraphocodeConfig::default(); // uses src/**/*.rs
+    let config = Config::default(); // uses src/**/*.rs
 
     let (files, entities) = bootstrap::bootstrap_code(&mut kg, &config);
     assert!(files >= 10, "Should index 10+ .rs files, got {}", files);
@@ -271,8 +271,8 @@ fn test_v2_full_pipeline() {
     let rules_dir = dir.path().join(".claude").join("rules");
 
     // 1. Bootstrap with v2 (definitions + references)
-    let mut kg = autoclaw::load_or_create(&kg_path).unwrap();
-    let config = GraphocodeConfig {
+    let mut kg = chartcode::load_or_create(&kg_path).unwrap();
+    let config = Config {
         sources: SourcesConfig {
             code: vec![
                 "src/tier.rs".into(),
@@ -282,7 +282,7 @@ fn test_v2_full_pipeline() {
             conversations: false,
             documents: vec![],
         },
-        ..GraphocodeConfig::default()
+        ..Config::default()
     };
     bootstrap::bootstrap(&mut kg, &config, std::path::Path::new("."));
 
@@ -301,7 +301,7 @@ fn test_v2_full_pipeline() {
     );
 
     // 4. Sync rules
-    autoclaw::sync_rules::sync_rules(&kg, &rules_dir);
+    chartcode::sync_rules::sync_rules(&kg, &rules_dir);
     assert!(
         rules_dir.join("project-map.md").exists(),
         "project-map.md should exist"
@@ -345,8 +345,8 @@ fn test_v2_full_pipeline() {
     }
 
     // 7. Save and reload
-    autoclaw::save(&kg, &kg_path).unwrap();
-    let loaded = autoclaw::load_or_create(&kg_path).unwrap();
+    chartcode::save(&kg, &kg_path).unwrap();
+    let loaded = chartcode::load_or_create(&kg_path).unwrap();
     assert_eq!(loaded.stats().node_count, kg.stats().node_count);
     assert_eq!(loaded.stats().edge_count, kg.stats().edge_count);
 }
@@ -371,7 +371,7 @@ pub struct Node {
     );
     kg.reindex_file_v2("src/graph.rs", "fn test(n: Node) { let c = n.confidence; }");
 
-    autoclaw::sync_rules::sync_rules(&kg, &rules_dir);
+    chartcode::sync_rules::sync_rules(&kg, &rules_dir);
 
     // Find the model rule file
     let model_rule = std::fs::read_dir(&rules_dir)
@@ -402,13 +402,13 @@ pub struct Node {
 #[test]
 fn test_v2_bootstrap_creates_edges() {
     let mut kg = KnowledgeGraph::new();
-    let config = GraphocodeConfig {
+    let config = Config {
         sources: SourcesConfig {
             code: vec!["src/tier.rs".into()],
             conversations: false,
             documents: vec![],
         },
-        ..GraphocodeConfig::default()
+        ..Config::default()
     };
     bootstrap::bootstrap_code(&mut kg, &config);
 

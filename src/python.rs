@@ -559,7 +559,7 @@ fn get_all_claude_conversations(
 
 /// PyO3 module definition.
 #[pymodule]
-fn autoclaw(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn chartcode(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyKnowledgeGraph>()?;
     m.add_function(wrap_pyfunction!(list_claude_projects, m)?)?;
     m.add_function(wrap_pyfunction!(parse_claude_project, m)?)?;

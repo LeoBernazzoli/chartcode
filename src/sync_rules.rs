@@ -382,7 +382,7 @@ pub struct Node {
         let rules_dir = dir.path().join(".claude").join("rules");
 
         let mut kg = KnowledgeGraph::new();
-        let config = crate::config::GraphocodeConfig {
+        let config = crate::config::Config {
             sources: crate::config::SourcesConfig {
                 code: vec!["src/tier.rs".into(), "src/model.rs".into()],
                 conversations: false,

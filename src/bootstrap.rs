@@ -1,6 +1,6 @@
 use crate::chunker;
 use crate::claude_parser;
-use crate::config::GraphocodeConfig;
+use crate::config::Config;
 use crate::graph::KnowledgeGraph;
 use crate::model::{Node, Source};
 use crate::tier::ImportanceTier;
@@ -170,14 +170,14 @@ fn build_unique_global_lookup(
 
 /// CHANNEL 1: Index all code files using tree-sitter. Deterministic, 0 tokens.
 /// V2: extracts both definitions AND references for complete code graph.
-pub fn bootstrap_code(kg: &mut KnowledgeGraph, config: &GraphocodeConfig) -> (usize, usize) {
+pub fn bootstrap_code(kg: &mut KnowledgeGraph, config: &Config) -> (usize, usize) {
     let base_dir = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
     bootstrap_code_at(kg, config, &base_dir)
 }
 
 pub fn bootstrap_code_at(
     kg: &mut KnowledgeGraph,
-    config: &GraphocodeConfig,
+    config: &Config,
     base_dir: &Path,
 ) -> (usize, usize) {
     let parsed_files = collect_parsed_code_files(base_dir);
@@ -795,7 +795,7 @@ pub fn bootstrap_conversations(project_path: &Path) -> Vec<(String, String)> {
 }
 
 /// CHANNEL 3: Process business documents. Returns chunked text for Haiku extraction.
-pub fn bootstrap_documents(config: &GraphocodeConfig) -> Vec<(String, String)> {
+pub fn bootstrap_documents(config: &Config) -> Vec<(String, String)> {
     let mut results = Vec::new();
     for doc_path in &config.sources.documents {
         if let Ok(content) = std::fs::read_to_string(doc_path) {
@@ -812,11 +812,7 @@ pub fn bootstrap_documents(config: &GraphocodeConfig) -> Vec<(String, String)> {
 /// Code indexing is done entirely in Rust (deterministic, 0 tokens).
 /// Conversations and documents produce text that needs to be passed to Haiku
 /// for semantic extraction (done by the /chartcode:start skill which orchestrates LLM calls).
-pub fn bootstrap(
-    kg: &mut KnowledgeGraph,
-    config: &GraphocodeConfig,
-    project_path: &Path,
-) -> BootstrapReport {
+pub fn bootstrap(kg: &mut KnowledgeGraph, config: &Config, project_path: &Path) -> BootstrapReport {
     let (files, code_entities) = bootstrap_code_at(kg, config, project_path);
 
     let conversation_texts = if config.sources.conversations {
@@ -863,15 +859,15 @@ mod tests {
 
     #[test]
     fn test_bootstrap_code_on_self() {
-        // Bootstrap the autoclaw project itself
+        // Bootstrap this repository itself
         let mut kg = KnowledgeGraph::new();
-        let config = GraphocodeConfig {
+        let config = Config {
             sources: crate::config::SourcesConfig {
                 code: vec!["src/**/*.rs".into()],
                 conversations: false,
                 documents: vec![],
             },
-            ..GraphocodeConfig::default()
+            ..Config::default()
         };
 
         let (files, entities) = bootstrap_code(&mut kg, &config);
@@ -891,13 +887,13 @@ mod tests {
     #[test]
     fn test_bootstrap_code_entities_are_code_analysis_source() {
         let mut kg = KnowledgeGraph::new();
-        let config = GraphocodeConfig {
+        let config = Config {
             sources: crate::config::SourcesConfig {
                 code: vec!["src/tier.rs".into()],
                 conversations: false,
                 documents: vec![],
             },
-            ..GraphocodeConfig::default()
+            ..Config::default()
         };
 
         bootstrap_code(&mut kg, &config);
@@ -944,7 +940,7 @@ class OwnerController {
         .unwrap();
 
         let mut kg = KnowledgeGraph::new();
-        let config = GraphocodeConfig::default();
+        let config = Config::default();
         let (files, entities) = bootstrap_code_at(&mut kg, &config, dir.path());
 
         assert_eq!(files, 2, "Should index both Java files");
@@ -960,13 +956,13 @@ class OwnerController {
 
     #[test]
     fn test_bootstrap_documents_with_nonexistent() {
-        let config = GraphocodeConfig {
+        let config = Config {
             sources: crate::config::SourcesConfig {
                 code: vec![],
                 conversations: false,
                 documents: vec!["nonexistent.md".into()],
             },
-            ..GraphocodeConfig::default()
+            ..Config::default()
         };
 
         let chunks = bootstrap_documents(&config);
@@ -975,13 +971,13 @@ class OwnerController {
 
     #[test]
     fn test_bootstrap_documents_with_real_file() {
-        let config = GraphocodeConfig {
+        let config = Config {
             sources: crate::config::SourcesConfig {
                 code: vec![],
                 conversations: false,
                 documents: vec!["README.md".into()],
             },
-            ..GraphocodeConfig::default()
+            ..Config::default()
         };
 
         let chunks = bootstrap_documents(&config);
@@ -995,13 +991,13 @@ class OwnerController {
     #[test]
     fn test_full_bootstrap_report() {
         let mut kg = KnowledgeGraph::new();
-        let config = GraphocodeConfig {
+        let config = Config {
             sources: crate::config::SourcesConfig {
                 code: vec!["src/tier.rs".into()],
                 conversations: false,
                 documents: vec![],
             },
-            ..GraphocodeConfig::default()
+            ..Config::default()
         };
 
         let report = bootstrap(&mut kg, &config, Path::new("."));

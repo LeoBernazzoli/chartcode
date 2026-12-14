@@ -1,4 +1,4 @@
-use autoclaw::accuracy::compute_accuracy_metrics;
+use chartcode::accuracy::compute_accuracy_metrics;
 use std::collections::BTreeSet;
 
 #[test]
