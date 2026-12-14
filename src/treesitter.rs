@@ -110,7 +110,7 @@ fn extract_generic(
 
     // ── ENTITY EXTRACTION ──
     match style {
-        LangStyle::Rust => extract_entity_rust(node, source, file, entities, parent_type),
+        LangStyle::Rust => extract_rust_item(node, source, file, entities, parent_type),
         _ => extract_entity_universal(node, source, file, entities, style, parent_type),
     }
 
@@ -140,7 +140,7 @@ fn extract_generic(
         }
         return; // Don't recurse normally for impl_item
     } else if is_class_like(kind, style) {
-        Some(get_name(node, source, style))
+        Some(get_name(node, source))
     } else {
         parent_type.map(|s| s.to_string())
     };
@@ -177,7 +177,7 @@ fn is_class_like(kind: &str, style: LangStyle) -> bool {
     }
 }
 
-fn get_name(node: &tree_sitter::Node, source: &[u8], _style: LangStyle) -> String {
+fn get_name(node: &tree_sitter::Node, source: &[u8]) -> String {
     node.child_by_field_name("name")
         .map(|n| node_text(&n, source).to_string())
         .unwrap_or_default()
@@ -325,7 +325,7 @@ fn extract_entity_universal(
             "field_declaration" | "property_declaration" => ("Field", true),
             _ => ("", false),
         },
-        LangStyle::Rust => ("", false), // Handled by extract_entity_rust
+        LangStyle::Rust => ("", false), // Handled by extract_rust_item
     };
 
     if !should_extract {
@@ -977,6 +977,28 @@ pub enum RefType {
     MethodCall,
 }
 
+impl RefType {
+    /// Label of the graph edge recorded for this kind of reference.
+    pub fn relation_type(&self) -> &'static str {
+        match self {
+            RefType::Calls | RefType::MethodCall => "calls",
+            RefType::ReadsField => "reads",
+            RefType::WritesField => "writes",
+            RefType::UsesType => "uses_type",
+        }
+    }
+
+    /// Inverse of [`RefType::relation_type`]; unknown labels count as calls.
+    pub fn from_relation_type(relation: &str) -> Self {
+        match relation {
+            "reads" => RefType::ReadsField,
+            "writes" => RefType::WritesField,
+            "uses_type" => RefType::UsesType,
+            _ => RefType::Calls,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CodeReference {
     pub source_file: String,
@@ -985,43 +1007,30 @@ pub struct CodeReference {
     pub ref_type: RefType,
 }
 
-/// Parse Rust source code and extract code entities.
-/// Deterministic, no LLM, milliseconds.
+/// Parse Rust source and return its definitions only (no references).
+/// Used by `chartcode reindex` to refresh a single edited file.
 pub fn parse_rust_code(source: &str, file_path: &str) -> Vec<CodeEntity> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .expect("Error loading Rust grammar");
-
-    let tree = match parser.parse(source, None) {
-        Some(t) => t,
-        None => return Vec::new(),
-    };
-
-    let root = tree.root_node();
-    let bytes = source.as_bytes();
-    let mut entities = Vec::new();
-    extract_from_node(&root, bytes, file_path, &mut entities, None);
-    entities
+    parse_rust_code_with_references(source, file_path).0
 }
 
-/// Parse Rust source code and extract both entities AND references.
-/// V2: returns (definitions, references) for complete code graph.
-pub fn parse_rust_code_v2(source: &str, file_path: &str) -> (Vec<CodeEntity>, Vec<CodeReference>) {
+/// Parse Rust source and return its definitions and its outgoing references.
+pub fn parse_rust_code_with_references(
+    source: &str,
+    file_path: &str,
+) -> (Vec<CodeEntity>, Vec<CodeReference>) {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .expect("Error loading Rust grammar");
 
-    let tree = match parser.parse(source, None) {
-        Some(t) => t,
-        None => return (Vec::new(), Vec::new()),
+    let Some(tree) = parser.parse(source, None) else {
+        return (Vec::new(), Vec::new());
     };
 
     let root = tree.root_node();
     let bytes = source.as_bytes();
     let mut entities = Vec::new();
-    extract_from_node(&root, bytes, file_path, &mut entities, None);
+    extract_rust_items(&root, bytes, file_path, &mut entities, None);
     let mut references = Vec::new();
     extract_references(&root, bytes, file_path, &mut references);
     (entities, references)
@@ -1186,281 +1195,125 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or("")
 }
 
-/// Rust-specific entity extraction (delegates to the v1 extract_from_node).
-/// Only extracts entities for the current node — does NOT recurse (recursion handled by extract_generic).
-fn extract_entity_rust(
+/// Walk a Rust syntax tree and collect every item definition.
+/// Functions inside an `impl` block are recorded as methods of its type.
+fn extract_rust_items(
     node: &tree_sitter::Node,
     source: &[u8],
     file: &str,
     entities: &mut Vec<CodeEntity>,
     impl_type: Option<&str>,
 ) {
-    // Use the existing Rust-specific logic but only for entity extraction (not recursion)
-    let kind = node.kind();
-    match kind {
-        "function_item" | "struct_item" | "enum_item" | "trait_item" | "use_declaration"
-        | "const_item" | "static_item" => {
-            // Create a temporary vec, extract, then move results
-            let mut temp = Vec::new();
-            extract_from_node_single(node, source, file, &mut temp, impl_type);
-            entities.extend(temp);
-        }
-        _ => {}
-    }
-}
-
-/// Extract entity from a single Rust AST node (no recursion).
-fn extract_from_node_single(
-    node: &tree_sitter::Node,
-    source: &[u8],
-    file: &str,
-    entities: &mut Vec<CodeEntity>,
-    impl_type: Option<&str>,
-) {
-    match node.kind() {
-        "function_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(&name_node, source).to_string();
-                let full_text = node_text(node, source);
-                let sig = first_line(full_text).to_string();
-                let etype = if impl_type.is_some() {
-                    "Method"
-                } else {
-                    "Function"
-                };
-                let def = if let Some(t) = impl_type {
-                    format!("{}::{} — {}", t, name, sig.trim())
-                } else {
-                    sig.trim().to_string()
-                };
-                entities.push(CodeEntity {
-                    name,
-                    entity_type: etype.into(),
-                    definition: def,
-                    file: file.into(),
-                    line_start: node.start_position().row + 1,
-                    line_end: node.end_position().row + 1,
-                });
+    if node.kind() == "impl_item" {
+        let type_name = node
+            .child_by_field_name("type")
+            .map(|n| node_text(&n, source).to_string());
+        if let Some(body) = node.child_by_field_name("body") {
+            let mut cursor = body.walk();
+            for child in body.children(&mut cursor) {
+                extract_rust_items(&child, source, file, entities, type_name.as_deref());
             }
         }
-        "struct_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(&name_node, source).to_string();
-                entities.push(CodeEntity {
-                    name: name.clone(),
-                    entity_type: "Struct".into(),
-                    definition: format!("struct {}", name),
-                    file: file.into(),
-                    line_start: node.start_position().row + 1,
-                    line_end: node.end_position().row + 1,
-                });
-                if let Some(body) = node.child_by_field_name("body") {
-                    let mut cursor = body.walk();
-                    for child in body.children(&mut cursor) {
-                        if child.kind() == "field_declaration" {
-                            if let Some(field_name) = child.child_by_field_name("name") {
-                                entities.push(CodeEntity {
-                                    name: format!("{}.{}", name, node_text(&field_name, source)),
-                                    entity_type: "Field".into(),
-                                    definition: node_text(&child, source).trim().to_string(),
-                                    file: file.into(),
-                                    line_start: child.start_position().row + 1,
-                                    line_end: child.end_position().row + 1,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        "enum_item" | "trait_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(&name_node, source).to_string();
-                let etype = if node.kind() == "enum_item" {
-                    "Enum"
-                } else {
-                    "Trait"
-                };
-                entities.push(CodeEntity {
-                    name,
-                    entity_type: etype.into(),
-                    definition: first_line(node_text(node, source)).trim().to_string(),
-                    file: file.into(),
-                    line_start: node.start_position().row + 1,
-                    line_end: node.end_position().row + 1,
-                });
-            }
-        }
-        "use_declaration" => {
-            let text = node_text(node, source).trim().to_string();
-            entities.push(CodeEntity {
-                name: text.clone(),
-                entity_type: "Import".into(),
-                definition: text,
-                file: file.into(),
-                line_start: node.start_position().row + 1,
-                line_end: node.end_position().row + 1,
-            });
-        }
-        "const_item" | "static_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                entities.push(CodeEntity {
-                    name: node_text(&name_node, source).to_string(),
-                    entity_type: "Const".into(),
-                    definition: first_line(node_text(node, source)).trim().to_string(),
-                    file: file.into(),
-                    line_start: node.start_position().row + 1,
-                    line_end: node.end_position().row + 1,
-                });
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Original v1 Rust extraction — used by parse_rust_code (v1 backward compat).
-fn extract_from_node(
-    node: &tree_sitter::Node,
-    source: &[u8],
-    file: &str,
-    entities: &mut Vec<CodeEntity>,
-    impl_type: Option<&str>,
-) {
-    match node.kind() {
-        "function_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(&name_node, source).to_string();
-                let full_text = node_text(node, source);
-                let sig = first_line(full_text).to_string();
-
-                let etype = if impl_type.is_some() {
-                    "Method"
-                } else {
-                    "Function"
-                };
-
-                let def = if let Some(t) = impl_type {
-                    format!("{}::{} — {}", t, name, sig.trim())
-                } else {
-                    sig.trim().to_string()
-                };
-
-                entities.push(CodeEntity {
-                    name,
-                    entity_type: etype.into(),
-                    definition: def,
-                    file: file.into(),
-                    line_start: node.start_position().row + 1,
-                    line_end: node.end_position().row + 1,
-                });
-            }
-        }
-        "struct_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(&name_node, source).to_string();
-                entities.push(CodeEntity {
-                    name: name.clone(),
-                    entity_type: "Struct".into(),
-                    definition: format!("struct {}", name),
-                    file: file.into(),
-                    line_start: node.start_position().row + 1,
-                    line_end: node.end_position().row + 1,
-                });
-
-                // Extract fields from body
-                if let Some(body) = node.child_by_field_name("body") {
-                    let mut cursor = body.walk();
-                    for child in body.children(&mut cursor) {
-                        if child.kind() == "field_declaration" {
-                            if let Some(field_name) = child.child_by_field_name("name") {
-                                let fname = node_text(&field_name, source).to_string();
-                                let fdef = node_text(&child, source).trim().to_string();
-                                entities.push(CodeEntity {
-                                    name: format!("{}.{}", name, fname),
-                                    entity_type: "Field".into(),
-                                    definition: fdef,
-                                    file: file.into(),
-                                    line_start: child.start_position().row + 1,
-                                    line_end: child.end_position().row + 1,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        "enum_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(&name_node, source).to_string();
-                entities.push(CodeEntity {
-                    name,
-                    entity_type: "Enum".into(),
-                    definition: first_line(node_text(node, source)).trim().to_string(),
-                    file: file.into(),
-                    line_start: node.start_position().row + 1,
-                    line_end: node.end_position().row + 1,
-                });
-            }
-        }
-        "trait_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(&name_node, source).to_string();
-                entities.push(CodeEntity {
-                    name,
-                    entity_type: "Trait".into(),
-                    definition: first_line(node_text(node, source)).trim().to_string(),
-                    file: file.into(),
-                    line_start: node.start_position().row + 1,
-                    line_end: node.end_position().row + 1,
-                });
-            }
-        }
-        "use_declaration" => {
-            let text = node_text(node, source).trim().to_string();
-            entities.push(CodeEntity {
-                name: text.clone(),
-                entity_type: "Import".into(),
-                definition: text,
-                file: file.into(),
-                line_start: node.start_position().row + 1,
-                line_end: node.end_position().row + 1,
-            });
-        }
-        "const_item" | "static_item" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(&name_node, source).to_string();
-                entities.push(CodeEntity {
-                    name,
-                    entity_type: "Const".into(),
-                    definition: first_line(node_text(node, source)).trim().to_string(),
-                    file: file.into(),
-                    line_start: node.start_position().row + 1,
-                    line_end: node.end_position().row + 1,
-                });
-            }
-        }
-        "impl_item" => {
-            // Get the type being implemented
-            let type_name = node
-                .child_by_field_name("type")
-                .map(|n| node_text(&n, source).to_string());
-
-            // Recurse into impl body with type context
-            if let Some(body) = node.child_by_field_name("body") {
-                let mut cursor = body.walk();
-                for child in body.children(&mut cursor) {
-                    extract_from_node(&child, source, file, entities, type_name.as_deref());
-                }
-            }
-            return; // Don't recurse normally — we handled children above
-        }
-        _ => {}
+        return;
     }
 
-    // Recurse into children (except impl_item which is handled above)
+    extract_rust_item(node, source, file, entities, impl_type);
+
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        extract_from_node(&child, source, file, entities, impl_type);
+        extract_rust_items(&child, source, file, entities, impl_type);
+    }
+}
+
+/// Record the definition declared by a single Rust node, if any (no recursion).
+fn extract_rust_item(
+    node: &tree_sitter::Node,
+    source: &[u8],
+    file: &str,
+    entities: &mut Vec<CodeEntity>,
+    impl_type: Option<&str>,
+) {
+    let line_start = node.start_position().row + 1;
+    let line_end = node.end_position().row + 1;
+    match node.kind() {
+        "function_item" => {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                let name = node_text(&name_node, source).to_string();
+                let signature = first_line(node_text(node, source)).trim();
+                let (entity_type, definition) = match impl_type {
+                    Some(t) => ("Method", format!("{}::{} — {}", t, name, signature)),
+                    None => ("Function", signature.to_string()),
+                };
+                entities.push(CodeEntity {
+                    name,
+                    entity_type: entity_type.into(),
+                    definition,
+                    file: file.into(),
+                    line_start,
+                    line_end,
+                });
+            }
+        }
+        "struct_item" => {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                let name = node_text(&name_node, source).to_string();
+                entities.push(CodeEntity {
+                    name: name.clone(),
+                    entity_type: "Struct".into(),
+                    definition: format!("struct {}", name),
+                    file: file.into(),
+                    line_start,
+                    line_end,
+                });
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut cursor = body.walk();
+                    for child in body.children(&mut cursor) {
+                        if child.kind() != "field_declaration" {
+                            continue;
+                        }
+                        if let Some(field_name) = child.child_by_field_name("name") {
+                            entities.push(CodeEntity {
+                                name: format!("{}.{}", name, node_text(&field_name, source)),
+                                entity_type: "Field".into(),
+                                definition: node_text(&child, source).trim().to_string(),
+                                file: file.into(),
+                                line_start: child.start_position().row + 1,
+                                line_end: child.end_position().row + 1,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        "enum_item" | "trait_item" | "const_item" | "static_item" => {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                let entity_type = match node.kind() {
+                    "enum_item" => "Enum",
+                    "trait_item" => "Trait",
+                    _ => "Const",
+                };
+                entities.push(CodeEntity {
+                    name: node_text(&name_node, source).to_string(),
+                    entity_type: entity_type.into(),
+                    definition: first_line(node_text(node, source)).trim().to_string(),
+                    file: file.into(),
+                    line_start,
+                    line_end,
+                });
+            }
+        }
+        "use_declaration" => {
+            let text = node_text(node, source).trim().to_string();
+            entities.push(CodeEntity {
+                name: text.clone(),
+                entity_type: "Import".into(),
+                definition: text,
+                file: file.into(),
+                line_start,
+                line_end,
+            });
+        }
+        _ => {}
     }
 }
 
@@ -1684,7 +1537,7 @@ pub enum GraphError {
         );
     }
 
-    // ── v2 reference extraction tests ─────────────────────────
+    // ── Reference extraction tests ─────────────────────────
 
     #[test]
     fn test_extract_call_references() {
@@ -1694,7 +1547,7 @@ fn caller() {
     let x = other_func();
 }
 "#;
-        let (_, refs) = parse_rust_code_v2(code, "src/test.rs");
+        let (_, refs) = parse_rust_code_with_references(code, "src/test.rs");
         let calls: Vec<_> = refs
             .iter()
             .filter(|r| r.ref_type == RefType::Calls)
@@ -1717,7 +1570,7 @@ fn reader(node: Node) {
     let t = node.tier;
 }
 "#;
-        let (_, refs) = parse_rust_code_v2(code, "src/test.rs");
+        let (_, refs) = parse_rust_code_with_references(code, "src/test.rs");
         let reads: Vec<_> = refs
             .iter()
             .filter(|r| r.ref_type == RefType::ReadsField)
@@ -1739,7 +1592,7 @@ fn writer(node: &mut Node) {
     node.confidence = 0.9;
 }
 "#;
-        let (_, refs) = parse_rust_code_v2(code, "src/test.rs");
+        let (_, refs) = parse_rust_code_with_references(code, "src/test.rs");
         let writes: Vec<_> = refs
             .iter()
             .filter(|r| r.ref_type == RefType::WritesField)
@@ -1757,7 +1610,7 @@ fn processor(nodes: Vec<Node>, edges: &[Edge]) -> Option<NodeId> {
     None
 }
 "#;
-        let (_, refs) = parse_rust_code_v2(code, "src/test.rs");
+        let (_, refs) = parse_rust_code_with_references(code, "src/test.rs");
         let types: Vec<_> = refs
             .iter()
             .filter(|r| r.ref_type == RefType::UsesType)
@@ -1784,7 +1637,7 @@ fn user(kg: &mut KnowledgeGraph) {
     let n = kg.lookup("test");
 }
 "#;
-        let (_, refs) = parse_rust_code_v2(code, "src/test.rs");
+        let (_, refs) = parse_rust_code_with_references(code, "src/test.rs");
         let methods: Vec<_> = refs
             .iter()
             .filter(|r| r.ref_type == RefType::MethodCall)
@@ -1805,7 +1658,7 @@ fn user(kg: &mut KnowledgeGraph) {
 pub fn hello() -> bool { true }
 fn caller() { hello(); }
 "#;
-        let (entities, refs) = parse_rust_code_v2(code, "src/test.rs");
+        let (entities, refs) = parse_rust_code_with_references(code, "src/test.rs");
         assert!(!entities.is_empty(), "Should return entities");
         assert!(!refs.is_empty(), "Should return references");
         assert!(entities.iter().any(|e| e.name == "hello"));
@@ -1820,7 +1673,7 @@ fn caller() { hello(); }
         let code = r#"
 fn test(s: String, v: Vec<u64>, h: HashMap<String, bool>) {}
 "#;
-        let (_, refs) = parse_rust_code_v2(code, "src/test.rs");
+        let (_, refs) = parse_rust_code_with_references(code, "src/test.rs");
         let types: Vec<_> = refs
             .iter()
             .filter(|r| r.ref_type == RefType::UsesType)
@@ -1840,7 +1693,7 @@ fn test() {
     let x = Module::function();
 }
 "#;
-        let (_, refs) = parse_rust_code_v2(code, "src/test.rs");
+        let (_, refs) = parse_rust_code_with_references(code, "src/test.rs");
         assert!(
             refs.iter()
                 .any(|r| r.target_name == "function" && r.ref_type == RefType::Calls)
@@ -1850,7 +1703,7 @@ fn test() {
     #[test]
     fn test_reference_line_numbers() {
         let code = "fn a() {}\nfn b() { a(); }";
-        let (_, refs) = parse_rust_code_v2(code, "test.rs");
+        let (_, refs) = parse_rust_code_with_references(code, "test.rs");
         let call = refs.iter().find(|r| r.target_name == "a").unwrap();
         assert_eq!(call.source_line, 2);
     }
@@ -1858,7 +1711,7 @@ fn test() {
     #[test]
     fn test_real_codebase_references() {
         let code = std::fs::read_to_string("src/graph.rs").unwrap();
-        let (entities, refs) = parse_rust_code_v2(&code, "src/graph.rs");
+        let (entities, refs) = parse_rust_code_with_references(&code, "src/graph.rs");
         assert!(!entities.is_empty());
         assert!(!refs.is_empty(), "graph.rs should have references");
         // graph.rs uses Node, Edge, etc.

@@ -358,7 +358,7 @@ fn test_v2_rules_have_frontmatter() {
     let rules_dir = dir.path().join(".claude").join("rules");
 
     let mut kg = KnowledgeGraph::new();
-    kg.reindex_file_v2(
+    kg.reindex_file_with_references(
         "src/model.rs",
         r#"
 pub struct Node {
@@ -369,7 +369,7 @@ pub struct Node {
 }
 "#,
     );
-    kg.reindex_file_v2("src/graph.rs", "fn test(n: Node) { let c = n.confidence; }");
+    kg.reindex_file_with_references("src/graph.rs", "fn test(n: Node) { let c = n.confidence; }");
 
     chartcode::sync_rules::sync_rules(&kg, &rules_dir);
 

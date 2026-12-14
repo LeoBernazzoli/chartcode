@@ -65,11 +65,11 @@ fn plugin_assets_use_chartcode_commands() {
 #[test]
 fn generated_rules_reference_chartcode() {
     let mut kg = KnowledgeGraph::new();
-    kg.reindex_file_v2(
+    kg.reindex_file_with_references(
         "src/model.rs",
         "pub struct Node { pub id: u64, pub name: String, pub tier: u8, pub confidence: f32 }",
     );
-    kg.reindex_file_v2("src/graph.rs", "fn r(n: &Node) { let _ = n.id; }");
+    kg.reindex_file_with_references("src/graph.rs", "fn r(n: &Node) { let _ = n.id; }");
 
     let dir = tempfile::tempdir().unwrap();
     let rules_dir = dir.path().join(".claude").join("rules");

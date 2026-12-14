@@ -596,18 +596,11 @@ pub fn bootstrap_code_at(
             if let Some(target_idx) = target_node {
                 let target_id = indexed_entities[target_idx].id;
                 if file_node_id != 0 && file_node_id != target_id {
-                    let ref_type_str = match reference.ref_type {
-                        treesitter::RefType::Calls => "calls",
-                        treesitter::RefType::ReadsField => "reads",
-                        treesitter::RefType::WritesField => "writes",
-                        treesitter::RefType::UsesType => "uses_type",
-                        treesitter::RefType::MethodCall => "calls",
-                    };
                     let edge = crate::model::Edge::new(
                         0,
                         file_node_id,
                         target_id,
-                        ref_type_str.to_string(),
+                        reference.ref_type.relation_type().to_string(),
                         1.0,
                         Source::CodeAnalysis {
                             file: parsed_file.path.clone(),

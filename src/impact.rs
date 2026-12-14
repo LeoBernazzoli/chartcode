@@ -570,8 +570,8 @@ mod tests {
     #[test]
     fn test_impact_from_diff_v2_outputs_json() {
         let mut kg = KnowledgeGraph::new();
-        kg.reindex_file_v2("src/model.rs", "pub struct Node { pub confidence: f32 }");
-        kg.reindex_file_v2("src/graph.rs", "fn r(n: Node) { let c = n.confidence; }");
+        kg.reindex_file_with_references("src/model.rs", "pub struct Node { pub confidence: f32 }");
+        kg.reindex_file_with_references("src/graph.rs", "fn r(n: Node) { let c = n.confidence; }");
 
         let tool_input = r#"{"file_path":"src/model.rs","old_string":"pub confidence: f32","new_string":"pub certainty: f32"}"#;
         let output = impact_from_diff_v2(&kg, tool_input);
@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn test_impact_from_diff_v2_empty_for_internal_change() {
         let mut kg = KnowledgeGraph::new();
-        kg.reindex_file_v2("src/chunker.rs", "fn internal() { let x = 1; }");
+        kg.reindex_file_with_references("src/chunker.rs", "fn internal() { let x = 1; }");
 
         let tool_input =
             r#"{"file_path":"src/chunker.rs","old_string":"let x = 1;","new_string":"let x = 2;"}"#;
@@ -612,10 +612,10 @@ mod tests {
     #[test]
     fn test_impact_from_diff_v2_pattern_grouped() {
         let mut kg = KnowledgeGraph::new();
-        kg.reindex_file_v2("src/chunker.rs", "pub fn chunk_text(t: &str) {}");
-        kg.reindex_file_v2("src/a.rs", "fn a() { chunk_text(\"x\"); }");
-        kg.reindex_file_v2("src/b.rs", "fn b() { chunk_text(\"y\"); }");
-        kg.reindex_file_v2("src/c.rs", "fn c() { chunk_text(\"z\"); }");
+        kg.reindex_file_with_references("src/chunker.rs", "pub fn chunk_text(t: &str) {}");
+        kg.reindex_file_with_references("src/a.rs", "fn a() { chunk_text(\"x\"); }");
+        kg.reindex_file_with_references("src/b.rs", "fn b() { chunk_text(\"y\"); }");
+        kg.reindex_file_with_references("src/c.rs", "fn c() { chunk_text(\"z\"); }");
 
         let tool_input = r#"{"file_path":"src/chunker.rs","old_string":"pub fn chunk_text","new_string":"pub fn split_text"}"#;
         let output = impact_from_diff_v2(&kg, tool_input);
@@ -636,8 +636,8 @@ mod tests {
     fn test_impact_from_diff_v2_hook_format() {
         // Test with the format that Claude Code hooks send (tool_input nested)
         let mut kg = KnowledgeGraph::new();
-        kg.reindex_file_v2("src/model.rs", "pub struct Node { pub confidence: f32 }");
-        kg.reindex_file_v2("src/graph.rs", "fn r(n: Node) { let c = n.confidence; }");
+        kg.reindex_file_with_references("src/model.rs", "pub struct Node { pub confidence: f32 }");
+        kg.reindex_file_with_references("src/graph.rs", "fn r(n: Node) { let c = n.confidence; }");
 
         let hook_input = r#"{
             "session_id": "abc123",

@@ -297,8 +297,8 @@ mod tests {
     #[test]
     fn test_generate_project_map() {
         let mut kg = KnowledgeGraph::new();
-        kg.reindex_file_v2("src/model.rs", "pub struct Node { pub id: u64 }");
-        kg.reindex_file_v2("src/graph.rs", "fn test(n: Node) { let x = n.id; }");
+        kg.reindex_file_with_references("src/model.rs", "pub struct Node { pub id: u64 }");
+        kg.reindex_file_with_references("src/graph.rs", "fn test(n: Node) { let x = n.id; }");
 
         let map = generate_project_map(&kg);
         assert!(map.contains("model"), "Should mention model.rs: {}", map);
@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn test_generate_file_rule() {
         let mut kg = KnowledgeGraph::new();
-        kg.reindex_file_v2(
+        kg.reindex_file_with_references(
             "src/model.rs",
             r#"
 pub struct Node {
@@ -346,7 +346,7 @@ pub struct Node {
 }
 "#,
         );
-        kg.reindex_file_v2("src/graph.rs", "fn r(n: &Node) { let c = n.confidence; }");
+        kg.reindex_file_with_references("src/graph.rs", "fn r(n: &Node) { let c = n.confidence; }");
 
         let rule = generate_file_rule(&kg, "src/model.rs");
         assert!(rule.contains("paths:"), "Should have frontmatter: {}", rule);
@@ -364,11 +364,11 @@ pub struct Node {
         let rules_dir = dir.path().join(".claude").join("rules");
 
         let mut kg = KnowledgeGraph::new();
-        kg.reindex_file_v2(
+        kg.reindex_file_with_references(
             "src/model.rs",
             "pub struct Node { pub id: u64, pub name: String, pub tier: u8, pub confidence: f32 }",
         );
-        kg.reindex_file_v2("src/graph.rs", "fn r(n: Node) { let c = n.confidence; }");
+        kg.reindex_file_with_references("src/graph.rs", "fn r(n: Node) { let c = n.confidence; }");
 
         sync_rules(&kg, &rules_dir);
 
