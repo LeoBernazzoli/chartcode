@@ -31,7 +31,7 @@ pub fn build(kg: &KnowledgeGraph) -> String {
     let mut entries: HashMap<String, (String, usize, BTreeSet<String>)> = HashMap::new();
 
     for node in kg.all_nodes() {
-        let name = short_name(&node.name);
+        let name = node.short_name();
         if INDEXED_TYPES.contains(&node.node_type.as_str()) && name.len() >= MIN_NAME_LEN {
             entries
                 .entry(name.to_string())
@@ -40,15 +40,15 @@ pub fn build(kg: &KnowledgeGraph) -> String {
     }
 
     for node in kg.all_nodes() {
-        let Some(entry) = entries.get_mut(short_name(&node.name)) else {
+        let Some(entry) = entries.get_mut(node.short_name()) else {
             continue;
         };
-        let inbound = kg.inbound_reference_count(&node.name);
+        let inbound = kg.inbound_reference_count(node.id);
         if inbound == 0 {
             continue;
         }
         entry.1 = entry.1.max(inbound);
-        for reference in kg.references_to(&node.name) {
+        for reference in kg.references_to(node.id) {
             let file = std::path::Path::new(&reference.source_file)
                 .file_name()
                 .and_then(|f| f.to_str())
@@ -83,11 +83,6 @@ pub fn lookup(index: &str, old_string: &str) -> String {
         }
     }
     report
-}
-
-/// Last segment of a dotted name: `User.password_hash` -> `password_hash`.
-fn short_name(name: &str) -> &str {
-    name.rsplit('.').next().unwrap_or(name)
 }
 
 #[cfg(test)]

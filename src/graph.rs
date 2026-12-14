@@ -352,45 +352,39 @@ impl KnowledgeGraph {
         }
     }
 
-    /// Get all references pointing to an entity by exact name.
-    pub fn references_to(&self, entity_name: &str) -> Vec<crate::treesitter::CodeReference> {
-        // Use exact name match first, fallback to lookup
-        let target = self
-            .all_nodes()
-            .find(|n| n.name == entity_name)
-            .map(|n| n.id)
-            .or_else(|| self.lookup(entity_name).map(|n| n.id));
-
-        let target = match target {
-            Some(id) => id,
-            None => return Vec::new(),
+    /// References extracted from source code that point at node `id`: one
+    /// per inbound code-analysis edge, in the order the edges were added.
+    pub fn references_to(&self, id: NodeId) -> Vec<crate::treesitter::CodeReference> {
+        let Some(target) = self.nodes.get(&id) else {
+            return Vec::new();
         };
-
-        let mut refs = Vec::new();
-        for edge in &self.edges {
-            if edge.to == target {
-                if let Source::CodeAnalysis { ref file } = edge.source {
-                    refs.push(crate::treesitter::CodeReference {
-                        source_file: file.clone(),
-                        source_line: 0, // edge doesn't store line, but file is enough
-                        target_name: entity_name.to_string(),
-                        ref_type: crate::treesitter::RefType::from_relation_type(
-                            &edge.relation_type,
-                        ),
-                    });
-                }
-            }
-        }
-        refs
+        self.inbound_edges(id)
+            .filter_map(|edge| match &edge.source {
+                Source::CodeAnalysis { file } => Some(crate::treesitter::CodeReference {
+                    source_file: file.clone(),
+                    source_line: 0, // edges do not record line numbers
+                    target_name: target.name.clone(),
+                    ref_type: crate::treesitter::RefType::from_relation_type(&edge.relation_type),
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
-    /// Count inbound references to an entity by name.
-    pub fn inbound_reference_count(&self, entity_name: &str) -> usize {
-        let target = match self.lookup(entity_name) {
-            Some(n) => n.id,
-            None => return 0,
-        };
-        self.edges.iter().filter(|e| e.to == target).count()
+    /// Number of edges from other nodes that point at node `id`, whatever
+    /// their source.
+    pub fn inbound_reference_count(&self, id: NodeId) -> usize {
+        self.inbound_edges(id).count()
+    }
+
+    /// Edges from other nodes that point at node `id`.
+    fn inbound_edges(&self, id: NodeId) -> impl Iterator<Item = &Edge> {
+        self.adjacency
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter_map(|&idx| self.edges.get(idx))
+            .filter(move |edge| edge.to == id && edge.from != id)
     }
 
     /// Get all nodes of a given type.
@@ -1428,8 +1422,15 @@ mod tests {
 
     // ── Reference edge tests ─────────────────────────
 
+    fn node_id(kg: &KnowledgeGraph, name: &str) -> NodeId {
+        kg.all_nodes()
+            .find(|n| n.name == name)
+            .unwrap_or_else(|| panic!("no node named {name}"))
+            .id
+    }
+
     #[test]
-    fn test_reindex_v2_creates_reference_edges() {
+    fn test_reindex_with_references_creates_reference_edges() {
         let mut kg = KnowledgeGraph::new();
         kg.reindex_file_with_references("src/model.rs", "pub struct Node { pub confidence: f32 }");
         kg.reindex_file_with_references(
@@ -1440,20 +1441,39 @@ fn relevance(node: &Node) {
 }
 "#,
         );
-        // Should have reference edges
-        assert!(kg.stats().edge_count > 0, "Should have reference edges");
+        let field_refs = kg.references_to(node_id(&kg, "Node.confidence"));
+        assert_eq!(field_refs.len(), 1, "{field_refs:?}");
+        assert_eq!(field_refs[0].source_file, "src/graph.rs");
+        assert_eq!(
+            field_refs[0].ref_type,
+            crate::treesitter::RefType::ReadsField
+        );
+
+        // Every type identifier is a use, so the struct's own file, where
+        // its name appears, counts too.
+        let node_refs: Vec<(String, crate::treesitter::RefType)> = kg
+            .references_to(node_id(&kg, "Node"))
+            .into_iter()
+            .map(|r| (r.source_file, r.ref_type))
+            .collect();
+        assert_eq!(
+            node_refs,
+            [
+                ("src/model.rs".into(), crate::treesitter::RefType::UsesType),
+                ("src/graph.rs".into(), crate::treesitter::RefType::UsesType),
+            ]
+        );
     }
 
     #[test]
     fn test_inbound_reference_count() {
         let mut kg = KnowledgeGraph::new();
-        kg.reindex_file_with_references("src/model.rs", "pub struct Node { pub id: u64 }");
-        kg.reindex_file_with_references("src/a.rs", "fn a(n: Node) {}");
-        kg.reindex_file_with_references("src/b.rs", "fn b(n: Node) {}");
-        kg.reindex_file_with_references("src/c.rs", "fn c(n: Node) {}");
+        kg.reindex_file_with_references("src/model.rs", "pub fn target() {}");
+        kg.reindex_file_with_references("src/a.rs", "fn a() { target(); }");
+        kg.reindex_file_with_references("src/b.rs", "fn b() { target(); }");
+        kg.reindex_file_with_references("src/c.rs", "fn c() { target(); }");
 
-        let count = kg.inbound_reference_count("Node");
-        assert!(count >= 3, "Expected >=3 refs to Node, got {}", count);
+        assert_eq!(kg.inbound_reference_count(node_id(&kg, "target")), 3);
     }
 
     #[test]
@@ -1463,26 +1483,57 @@ fn relevance(node: &Node) {
         kg.reindex_file_with_references("src/boot.rs", "fn boot() { chunk_text(\"x\"); }");
         kg.reindex_file_with_references("src/graph.rs", "fn proc() { chunk_text(\"y\"); }");
 
-        let refs = kg.references_to("chunk_text");
-        assert!(
-            refs.len() >= 2,
-            "chunk_text should have >=2 refs, got {}",
-            refs.len()
-        );
+        let files: Vec<String> = kg
+            .references_to(node_id(&kg, "chunk_text"))
+            .into_iter()
+            .map(|r| r.source_file)
+            .collect();
+        assert_eq!(files, ["src/boot.rs", "src/graph.rs"]);
     }
 
     #[test]
-    fn test_reindex_v2_cleans_old_edges() {
+    fn test_references_are_counted_per_node_not_per_name() {
+        let mut kg = KnowledgeGraph::new();
+        let file = |name: &str| Source::CodeAnalysis { file: name.into() };
+        let mut add = |name: &str, node_type: &str, path: &str| {
+            kg.add_node(Node::new(
+                0,
+                name.into(),
+                node_type.into(),
+                String::new(),
+                1.0,
+                file(path),
+            ))
+            .unwrap()
+        };
+        let config_a = add("Config", "Struct", "src/a.rs");
+        let config_b = add("Config", "Struct", "src/b.rs");
+        let user = add("src/user.rs", "File", "src/user.rs");
+        kg.add_edge(Edge::new(
+            0,
+            user,
+            config_b,
+            "uses_type".into(),
+            1.0,
+            file("src/user.rs"),
+        ))
+        .unwrap();
+
+        assert_eq!(kg.inbound_reference_count(config_a), 0);
+        assert!(kg.references_to(config_a).is_empty());
+        assert_eq!(kg.inbound_reference_count(config_b), 1);
+        assert_eq!(kg.references_to(config_b)[0].source_file, "src/user.rs");
+    }
+
+    #[test]
+    fn test_reindex_with_references_cleans_old_edges() {
         let mut kg = KnowledgeGraph::new();
         kg.reindex_file_with_references("src/model.rs", "pub fn target() {}");
         kg.reindex_file_with_references("src/a.rs", "fn a() { target(); }");
-
-        let before = kg.inbound_reference_count("target");
-        assert!(before >= 1);
+        assert_eq!(kg.inbound_reference_count(node_id(&kg, "target")), 1);
 
         // Reindex a.rs without the call
         kg.reindex_file_with_references("src/a.rs", "fn a() { }");
-        let after = kg.inbound_reference_count("target");
-        assert!(after < before, "Old edge should be removed after reindex");
+        assert_eq!(kg.inbound_reference_count(node_id(&kg, "target")), 0);
     }
 }

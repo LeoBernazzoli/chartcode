@@ -124,7 +124,7 @@ pub fn generate_project_map(kg: &KnowledgeGraph) -> String {
                 matches!(&n.source, Source::CodeAnalysis { file } if file == file_path)
                     && n.node_type != "File"
             })
-            .map(|n| kg.inbound_reference_count(&n.name))
+            .map(|n| kg.inbound_reference_count(n.id))
             .sum();
 
         let rank = ranks.get(file_path).copied().unwrap_or(0.0);
@@ -211,9 +211,9 @@ pub fn generate_file_rule(kg: &KnowledgeGraph, file_path: &str) -> String {
 
     // Sort by PageRank (inbound reference count as proxy)
     entities.sort_by(|a, b| {
-        let a_refs = kg.inbound_reference_count(&a.name);
-        let b_refs = kg.inbound_reference_count(&b.name);
-        b_refs.cmp(&a_refs)
+        let a_refs = kg.inbound_reference_count(a.id);
+        let b_refs = kg.inbound_reference_count(b.id);
+        b_refs.cmp(&a_refs).then_with(|| a.name.cmp(&b.name))
     });
 
     // Group by type
@@ -231,7 +231,7 @@ pub fn generate_file_rule(kg: &KnowledgeGraph, file_path: &str) -> String {
 
     // Structs with field reference info
     for s in &structs {
-        let refs_in = kg.inbound_reference_count(&s.name);
+        let refs_in = kg.inbound_reference_count(s.id);
         output.push_str(&format!("{}: {} refs IN\n", s.name, refs_in));
 
         // Find fields of this struct
@@ -241,16 +241,10 @@ pub fn generate_file_rule(kg: &KnowledgeGraph, file_path: &str) -> String {
             .filter(|e| e.node_type == "Field" && e.name.starts_with(&prefix))
         {
             let field_short = field.name.strip_prefix(&prefix).unwrap_or(&field.name);
-            let reads = kg
-                .references_to(&field.name)
-                .iter()
-                .filter(|r| r.ref_type == crate::treesitter::RefType::ReadsField)
-                .count();
-            let writes = kg
-                .references_to(&field.name)
-                .iter()
-                .filter(|r| r.ref_type == crate::treesitter::RefType::WritesField)
-                .count();
+            let references = kg.references_to(field.id);
+            let count = |ref_type| references.iter().filter(|r| r.ref_type == ref_type).count();
+            let reads = count(crate::treesitter::RefType::ReadsField);
+            let writes = count(crate::treesitter::RefType::WritesField);
             if reads > 0 || writes > 0 {
                 output.push_str(&format!(
                     "  .{}: letto in {} file, scritto in {}\n",
@@ -264,7 +258,7 @@ pub fn generate_file_rule(kg: &KnowledgeGraph, file_path: &str) -> String {
     if !functions.is_empty() {
         output.push('\n');
         for f in functions.iter().take(10) {
-            let refs_in = kg.inbound_reference_count(&f.name);
+            let refs_in = kg.inbound_reference_count(f.id);
             if refs_in > 0 {
                 output.push_str(&format!(
                     "{} ({}): {} refs IN\n",

@@ -97,12 +97,9 @@ fn main() {
         }
         "quick-impact" => cmd_quick_impact(&kg_path, &arg_or_stdin(&args, 2)),
         "impact-from-diff" => {
-            let tool_input = arg_or_stdin(&args, 2);
+            let hook_payload = arg_or_stdin(&args, 2);
             let kg = load_kg(&kg_path);
-            print!(
-                "{}",
-                chartcode::impact::impact_from_diff_v2(&kg, &tool_input)
-            );
+            print!("{}", chartcode::impact::impact_for_edit(&kg, &hook_payload));
         }
         "reindex" => {
             let file_path = required(&args, 2, "chartcode reindex <file_path>");

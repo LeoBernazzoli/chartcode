@@ -3,7 +3,7 @@ use chartcode::config::{Config, SourcesConfig};
 use chartcode::context::generate_context;
 use chartcode::file_context::file_context;
 use chartcode::graph::KnowledgeGraph;
-use chartcode::impact::{impact_analysis, impact_from_diff, impact_from_diff_v2};
+use chartcode::impact::{impact_analysis, impact_for_edit};
 use chartcode::model::*;
 use chartcode::reconcile::{
     NewFact, PromotionEntry, ReconcileInput, RelationEntry, SupersededEntry, garbage_collect,
@@ -109,12 +109,17 @@ fn test_full_pipeline() {
         impact
     );
 
-    // 8. Impact from diff
-    let diff_json = r#"{"file_path":"src/tier.rs","old_string":"pub fn relevance(","new_string":"pub fn compute_relevance("}"#;
-    let diff_impact = impact_from_diff(&kg, diff_json, 1);
+    // 8. Impact of an edit, as the PreToolUse hook reports it
+    let hook_payload = r#"{"tool_input":{"file_path":"src/tier.rs","old_string":"pub fn relevance(","new_string":"pub fn compute_relevance("}}"#;
+    let edit_report = hook_context(&impact_for_edit(&kg, hook_payload));
     assert!(
-        diff_impact.contains("relevance") || diff_impact.is_empty(),
-        "Should find relevance in diff or be empty if name too short"
+        edit_report.starts_with("⚠️ IMPACT: relevance\n"),
+        "{edit_report}"
+    );
+    // relevance() is called from context.rs and reconcile.rs
+    assert!(
+        edit_report.contains("context.rs") && edit_report.contains("reconcile.rs"),
+        "{edit_report}"
     );
 
     // 9. Supersede a decision
@@ -252,16 +257,16 @@ fn test_bootstrap_full_project() {
     assert!(kg.all_nodes().any(|n| n.name == "reconcile"));
 }
 
-// ── V2 Integration Tests ─────────────────────────
+// ── Rules and edit impact ─────────────────────────
 
-/// Test the full v2 pipeline: bootstrap with references → sync-rules → impact v2
+/// Bootstrap with references → sync-rules → impact of an edit
 #[test]
-fn test_v2_full_pipeline() {
+fn test_rules_and_edit_impact_pipeline() {
     let dir = tempfile::tempdir().unwrap();
     let kg_path = dir.path().join("test.kg");
     let rules_dir = dir.path().join(".claude").join("rules");
 
-    // 1. Bootstrap with v2 (definitions + references)
+    // 1. Bootstrap (definitions + references)
     let mut kg = chartcode::load_or_create(&kg_path).unwrap();
     let config = Config {
         sources: SourcesConfig {
@@ -284,7 +289,14 @@ fn test_v2_full_pipeline() {
     );
 
     // 3. Verify inbound references
-    let node_refs = kg.inbound_reference_count("Node");
+    let node_struct = kg
+        .all_nodes()
+        .find(|n| {
+            n.name == "Node"
+                && matches!(&n.source, Source::CodeAnalysis { file } if file.ends_with("src/model.rs"))
+        })
+        .expect("the Node struct of src/model.rs");
+    let node_refs = kg.inbound_reference_count(node_struct.id);
     assert!(
         node_refs > 0,
         "Node should have inbound references, got {}",
@@ -310,30 +322,17 @@ fn test_v2_full_pipeline() {
         map
     );
 
-    // 6. Test pattern-grouped impact v2
-    let impact = impact_from_diff_v2(
+    // 6. Impact of an edit, grouped by pattern
+    let edit_report = hook_context(&impact_for_edit(
         &kg,
         r#"{"file_path":"src/model.rs","old_string":"pub struct Node","new_string":"pub struct GraphNode"}"#,
+    ));
+    assert!(
+        edit_report.starts_with("⚠️ IMPACT: Node\n"),
+        "{edit_report}"
     );
-    if !impact.is_empty() {
-        let json: serde_json::Value =
-            serde_json::from_str(&impact).expect(&format!("Should be valid JSON: {}", impact));
-        assert!(
-            json.pointer("/hookSpecificOutput/additionalContext")
-                .is_some(),
-            "Should have additionalContext"
-        );
-        let ctx = json
-            .pointer("/hookSpecificOutput/additionalContext")
-            .unwrap()
-            .as_str()
-            .unwrap();
-        assert!(
-            ctx.contains("IMPACT"),
-            "Report should contain IMPACT: {}",
-            ctx
-        );
-    }
+    assert!(edit_report.contains("uses type Node"), "{edit_report}");
+    assert!(edit_report.contains("graph.rs"), "{edit_report}");
 
     // 7. Save and reload
     chartcode::save(&kg, &kg_path).unwrap();
@@ -344,7 +343,7 @@ fn test_v2_full_pipeline() {
 
 /// Test sync-rules generates path-specific rules with valid YAML frontmatter
 #[test]
-fn test_v2_rules_have_frontmatter() {
+fn test_rules_have_frontmatter() {
     let dir = tempfile::tempdir().unwrap();
     let rules_dir = dir.path().join(".claude").join("rules");
 
@@ -389,9 +388,9 @@ pub struct Node {
     );
 }
 
-/// Test that v2 bootstrap creates more edges than v1
+/// Bootstrap resolves references into edges
 #[test]
-fn test_v2_bootstrap_creates_edges() {
+fn test_bootstrap_creates_reference_edges() {
     let mut kg = KnowledgeGraph::new();
     let config = Config {
         sources: SourcesConfig {
@@ -406,6 +405,16 @@ fn test_v2_bootstrap_creates_edges() {
     // tier.rs has functions that reference ImportanceTier — should create edges
     assert!(
         kg.stats().edge_count > 0,
-        "V2 bootstrap should create reference edges"
+        "Bootstrap should create reference edges"
     );
+}
+
+/// The report inside a PreToolUse hook response.
+fn hook_context(output: &str) -> String {
+    let json: serde_json::Value = serde_json::from_str(output)
+        .unwrap_or_else(|e| panic!("invalid hook output {output:?}: {e}"));
+    json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no additionalContext in {output}"))
+        .to_string()
 }
