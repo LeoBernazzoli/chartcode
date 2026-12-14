@@ -50,7 +50,12 @@ pub fn impact_analysis(kg: &KnowledgeGraph, entity_name: &str, depth: usize) -> 
         ));
 
         // Detect breaking change patterns
-        detect_breaking_changes(&n.node.source, &n.node.name, &n.node.node_type, &mut warnings);
+        detect_breaking_changes(
+            &n.node.source,
+            &n.node.name,
+            &n.node.node_type,
+            &mut warnings,
+        );
     }
 
     // Depth > 1: follow indirect references
@@ -119,7 +124,10 @@ fn detect_breaking_changes(
     if let Source::CodeAnalysis { file } = source {
         let file_lower = file.to_lowercase();
         if file_lower.contains("storage") || file_lower.contains("serial") {
-            let w = format!("{}: field change may break deserialization of existing files", file);
+            let w = format!(
+                "{}: field change may break deserialization of existing files",
+                file
+            );
             if !warnings.contains(&w) {
                 warnings.push(w);
             }
@@ -136,7 +144,10 @@ fn detect_breaking_changes(
     }
 }
 
-fn resolve_matching_nodes<'a>(kg: &'a KnowledgeGraph, entity_name: &str) -> Vec<&'a crate::model::Node> {
+fn resolve_matching_nodes<'a>(
+    kg: &'a KnowledgeGraph,
+    entity_name: &str,
+) -> Vec<&'a crate::model::Node> {
     let matching_nodes: Vec<_> = kg
         .all_nodes()
         .filter(|n| n.name == entity_name && n.node_type != "File" && n.node_type != "Import")
@@ -166,10 +177,7 @@ pub fn impact_from_diff(kg: &KnowledgeGraph, tool_input: &str, depth: usize) -> 
         Err(_) => return String::new(),
     };
 
-    let old_string = v
-        .get("old_string")
-        .and_then(|s| s.as_str())
-        .unwrap_or("");
+    let old_string = v.get("old_string").and_then(|s| s.as_str()).unwrap_or("");
     if old_string.is_empty() {
         return String::new();
     }
@@ -289,7 +297,8 @@ pub fn impact_from_diff_v2(kg: &KnowledgeGraph, tool_input: &str) -> String {
     let mut entity_label = String::new();
     for entity_name in &affected {
         // Find the node by exact name
-        let node_id = kg.all_nodes()
+        let node_id = kg
+            .all_nodes()
             .find(|n| &n.name == entity_name)
             .map(|n| n.id);
 
@@ -435,12 +444,39 @@ mod tests {
         let mut kg = KnowledgeGraph::new();
 
         // A -> B -> C chain
-        kg.add_node(Node::new(1, "field_a".into(), "Field".into(), "field a".into(), 1.0,
-            Source::CodeAnalysis { file: "src/a.rs".into() })).unwrap();
-        kg.add_node(Node::new(2, "func_b".into(), "Function".into(), "reads field_a".into(), 1.0,
-            Source::CodeAnalysis { file: "src/b.rs".into() })).unwrap();
-        kg.add_node(Node::new(3, "func_c".into(), "Function".into(), "calls func_b".into(), 1.0,
-            Source::CodeAnalysis { file: "src/c.rs".into() })).unwrap();
+        kg.add_node(Node::new(
+            1,
+            "field_a".into(),
+            "Field".into(),
+            "field a".into(),
+            1.0,
+            Source::CodeAnalysis {
+                file: "src/a.rs".into(),
+            },
+        ))
+        .unwrap();
+        kg.add_node(Node::new(
+            2,
+            "func_b".into(),
+            "Function".into(),
+            "reads field_a".into(),
+            1.0,
+            Source::CodeAnalysis {
+                file: "src/b.rs".into(),
+            },
+        ))
+        .unwrap();
+        kg.add_node(Node::new(
+            3,
+            "func_c".into(),
+            "Function".into(),
+            "calls func_b".into(),
+            1.0,
+            Source::CodeAnalysis {
+                file: "src/c.rs".into(),
+            },
+        ))
+        .unwrap();
 
         // B reads A, C calls B
         let e1 = Edge::new(1, 2, 1, "reads".into(), 1.0, Source::Inferred);
@@ -541,10 +577,11 @@ mod tests {
         let output = impact_from_diff_v2(&kg, tool_input);
 
         if !output.is_empty() {
-            let json: serde_json::Value = serde_json::from_str(&output)
-                .expect(&format!("Should be valid JSON: {}", output));
+            let json: serde_json::Value =
+                serde_json::from_str(&output).expect(&format!("Should be valid JSON: {}", output));
             assert!(
-                json.pointer("/hookSpecificOutput/additionalContext").is_some(),
+                json.pointer("/hookSpecificOutput/additionalContext")
+                    .is_some(),
                 "Should have additionalContext: {}",
                 output
             );
@@ -556,9 +593,13 @@ mod tests {
         let mut kg = KnowledgeGraph::new();
         kg.reindex_file_v2("src/chunker.rs", "fn internal() { let x = 1; }");
 
-        let tool_input = r#"{"file_path":"src/chunker.rs","old_string":"let x = 1;","new_string":"let x = 2;"}"#;
+        let tool_input =
+            r#"{"file_path":"src/chunker.rs","old_string":"let x = 1;","new_string":"let x = 2;"}"#;
         let output = impact_from_diff_v2(&kg, tool_input);
-        assert!(output.is_empty(), "Internal change should produce no output");
+        assert!(
+            output.is_empty(),
+            "Internal change should produce no output"
+        );
     }
 
     #[test]
@@ -611,10 +652,11 @@ mod tests {
 
         let output = impact_from_diff_v2(&kg, hook_input);
         if !output.is_empty() {
-            let json: serde_json::Value = serde_json::from_str(&output)
-                .expect(&format!("Should be valid JSON: {}", output));
+            let json: serde_json::Value =
+                serde_json::from_str(&output).expect(&format!("Should be valid JSON: {}", output));
             assert!(
-                json.pointer("/hookSpecificOutput/additionalContext").is_some(),
+                json.pointer("/hookSpecificOutput/additionalContext")
+                    .is_some(),
                 "Should have additionalContext for hook format"
             );
         }

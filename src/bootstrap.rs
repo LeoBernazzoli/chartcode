@@ -97,10 +97,7 @@ fn collect_parsed_code_files(base_dir: &Path) -> Vec<ParsedCodeFile> {
     let supported_extensions = ["rs", "py", "ts", "tsx", "js", "jsx", "go", "java", "cs"];
     let mut parsed_files = Vec::new();
 
-    for entry in ignore::WalkBuilder::new(base_dir)
-        .hidden(false)
-        .build()
-    {
+    for entry in ignore::WalkBuilder::new(base_dir).hidden(false).build() {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
@@ -188,7 +185,8 @@ pub fn bootstrap_code_at(
     let mut entities = 0;
     let _ = config;
 
-    let all_files_set: HashSet<String> = parsed_files.iter().map(|file| file.path.clone()).collect();
+    let all_files_set: HashSet<String> =
+        parsed_files.iter().map(|file| file.path.clone()).collect();
 
     let mut indexed_entities: Vec<IndexedEntity> = Vec::new();
     let mut entities_by_file: HashMap<String, Vec<usize>> = HashMap::new();
@@ -285,7 +283,8 @@ pub fn bootstrap_code_at(
                                         .or_else(|| e.as_str().map(|s| s.to_string()))
                                 })
                                 .or_else(|| {
-                                    pkg.get("main").and_then(|m| m.as_str().map(|s| s.to_string()))
+                                    pkg.get("main")
+                                        .and_then(|m| m.as_str().map(|s| s.to_string()))
                                 })
                                 .unwrap_or_else(|| "src/index.ts".to_string());
 
@@ -314,7 +313,8 @@ pub fn bootstrap_code_at(
                                 [".ts", ".tsx", ".js", "/index.ts", "/index.js"]
                                     .iter()
                                     .find_map(|ext| {
-                                        let candidate = normalize_code_path(&format!("{}{}", base, ext));
+                                        let candidate =
+                                            normalize_code_path(&format!("{}{}", base, ext));
                                         if all_files_set.contains(&candidate) {
                                             return Some(candidate);
                                         }
@@ -329,34 +329,31 @@ pub fn bootstrap_code_at(
 
                             if let Some(resolved_path) = resolved {
                                 package_map.insert(name.to_string(), resolved_path.clone());
-                                if let Some(exports) = pkg.get("exports").and_then(|e| e.as_object())
+                                if let Some(exports) =
+                                    pkg.get("exports").and_then(|e| e.as_object())
                                 {
                                     for (subpath, value) in exports {
                                         if subpath == "." || subpath == "./package.json" {
                                             continue;
                                         }
-                                        let sub_entry = value
-                                            .as_str()
-                                            .map(|s| s.to_string())
-                                            .or_else(|| {
+                                        let sub_entry =
+                                            value.as_str().map(|s| s.to_string()).or_else(|| {
                                                 value
                                                     .get("import")
                                                     .or_else(|| value.get("default"))
-                                                    .and_then(|v| {
-                                                        v.as_str().map(|s| s.to_string())
-                                                    })
+                                                    .and_then(|v| v.as_str().map(|s| s.to_string()))
                                             });
                                         if let Some(sub) = sub_entry {
-                                            let sub_path = normalize_code_path(&if pkg_dir.is_empty()
-                                            {
-                                                sub.trim_start_matches("./").to_string()
-                                            } else {
-                                                format!(
-                                                    "{}/{}",
-                                                    pkg_dir,
-                                                    sub.trim_start_matches("./")
-                                                )
-                                            });
+                                            let sub_path =
+                                                normalize_code_path(&if pkg_dir.is_empty() {
+                                                    sub.trim_start_matches("./").to_string()
+                                                } else {
+                                                    format!(
+                                                        "{}/{}",
+                                                        pkg_dir,
+                                                        sub.trim_start_matches("./")
+                                                    )
+                                                });
                                             let sub_key = format!(
                                                 "{}/{}",
                                                 name,
@@ -418,8 +415,20 @@ pub fn bootstrap_code_at(
                         };
                         if !pkg_dir.is_empty() {
                             for name_part in after_import.split(',') {
-                                let name = name_part.trim().split_whitespace().next().unwrap_or("").trim_matches('(').trim();
-                                if !name.is_empty() && name.chars().next().map(|c| c.is_lowercase()).unwrap_or(false) {
+                                let name = name_part
+                                    .trim()
+                                    .split_whitespace()
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim_matches('(')
+                                    .trim();
+                                if !name.is_empty()
+                                    && name
+                                        .chars()
+                                        .next()
+                                        .map(|c| c.is_lowercase())
+                                        .unwrap_or(false)
+                                {
                                     // Might be a submodule — try to resolve as file
                                     if let Some(sub) =
                                         resolve_import_to_file(name, &resolved, &all_files_set)
@@ -485,12 +494,9 @@ pub fn bootstrap_code_at(
             if first_line.contains("import *") || first_line.contains("import *") {
                 // Find which file this wildcard import resolves to
                 let module_name = extract_module_from_import(imp, &parsed_file.path);
-                let resolved = package_map
-                    .get(&module_name)
-                    .cloned()
-                    .or_else(|| {
-                        resolve_import_to_file(&module_name, &parsed_file.path, &all_files_set)
-                    });
+                let resolved = package_map.get(&module_name).cloned().or_else(|| {
+                    resolve_import_to_file(&module_name, &parsed_file.path, &all_files_set)
+                });
 
                 if let Some(src_file) = resolved {
                     // Create edges to all public entities in that file
@@ -693,9 +699,7 @@ fn resolve_import_to_file(
     let is_relative = module_name.starts_with('.') || module_name.starts_with("./");
 
     if is_relative {
-        let clean = module_name
-            .trim_start_matches("./")
-            .trim_start_matches('.');
+        let clean = module_name.trim_start_matches("./").trim_start_matches('.');
         let base = if current_dir.is_empty() {
             clean.to_string()
         } else {
@@ -703,7 +707,9 @@ fn resolve_import_to_file(
         };
 
         // Try extensions
-        for ext in &[".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".cs"] {
+        for ext in &[
+            ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".cs",
+        ] {
             let candidate = normalize_code_path(&format!("{}{}", base, ext));
             if all_files.contains(&candidate) {
                 return Some(candidate);
@@ -723,7 +729,9 @@ fn resolve_import_to_file(
 
     // Same directory
     if !current_dir.is_empty() {
-        for ext in &[".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".cs"] {
+        for ext in &[
+            ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".cs",
+        ] {
             let candidate = normalize_code_path(&format!("{}/{}{}", current_dir, module_path, ext));
             if all_files.contains(&candidate) {
                 return Some(candidate);
@@ -846,7 +854,10 @@ mod tests {
         assert_eq!(entity_lookup_keys("Node"), vec!["Node".to_string()]);
         assert_eq!(
             entity_lookup_keys("User.password_hash"),
-            vec!["User.password_hash".to_string(), "password_hash".to_string()]
+            vec![
+                "User.password_hash".to_string(),
+                "password_hash".to_string()
+            ]
         );
     }
 

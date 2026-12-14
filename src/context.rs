@@ -1,6 +1,6 @@
 use crate::graph::KnowledgeGraph;
 use crate::model::Source;
-use crate::tier::{relevance, ImportanceTier};
+use crate::tier::{ImportanceTier, relevance};
 
 /// Generate markdown context for re-injection, ranked by relevance.
 /// `budget` is approximate token count (~4 chars per token).

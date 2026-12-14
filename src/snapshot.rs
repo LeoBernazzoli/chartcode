@@ -125,7 +125,8 @@ mod tests {
 
     #[test]
     fn test_extract_fix() {
-        let text = "[Assistant] The fix was to increase the threshold to 0.85 for better precision.";
+        let text =
+            "[Assistant] The fix was to increase the threshold to 0.85 for better precision.";
         let facts = extract_heuristic(text);
         assert!(facts.iter().any(|f| f.fact_type == FactType::Error)); // fix pattern is under error
     }

@@ -1,4 +1,4 @@
-use autoclaw::{load_or_create, KnowledgeGraph};
+use autoclaw::{KnowledgeGraph, load_or_create};
 use std::path::PathBuf;
 
 fn main() {
@@ -71,23 +71,38 @@ fn main() {
             let idx_path = kg_path.with_extension("idx");
             // Re-run the build-index logic inline
             {
-                let mut refs: std::collections::HashMap<String, (String, usize, std::collections::HashSet<String>)> =
-                    std::collections::HashMap::new();
+                let mut refs: std::collections::HashMap<
+                    String,
+                    (String, usize, std::collections::HashSet<String>),
+                > = std::collections::HashMap::new();
                 for node in kg.all_nodes() {
-                    if matches!(node.node_type.as_str(), "Function" | "Method" | "Struct" | "Field" | "Enum" | "Trait" | "Const") {
+                    if matches!(
+                        node.node_type.as_str(),
+                        "Function" | "Method" | "Struct" | "Field" | "Enum" | "Trait" | "Const"
+                    ) {
                         let name = if node.name.contains('.') {
-                            node.name.split('.').last().unwrap_or(&node.name).to_string()
+                            node.name
+                                .split('.')
+                                .last()
+                                .unwrap_or(&node.name)
+                                .to_string()
                         } else {
                             node.name.clone()
                         };
                         if name.len() >= 3 {
-                            refs.entry(name).or_insert_with(|| (node.node_type.clone(), 0, std::collections::HashSet::new()));
+                            refs.entry(name).or_insert_with(|| {
+                                (node.node_type.clone(), 0, std::collections::HashSet::new())
+                            });
                         }
                     }
                 }
                 for node in kg.all_nodes() {
                     let name = if node.name.contains('.') {
-                        node.name.split('.').last().unwrap_or(&node.name).to_string()
+                        node.name
+                            .split('.')
+                            .last()
+                            .unwrap_or(&node.name)
+                            .to_string()
                     } else {
                         node.name.clone()
                     };
@@ -111,7 +126,8 @@ fn main() {
                 let mut lines = Vec::new();
                 for (name, (etype, count, files)) in &refs {
                     if *count > 0 {
-                        let files_str: String = files.iter().take(10).cloned().collect::<Vec<_>>().join(",");
+                        let files_str: String =
+                            files.iter().take(10).cloned().collect::<Vec<_>>().join(",");
                         lines.push(format!("{}|{}|{}|{}", name, etype, count, files_str));
                     }
                 }
@@ -179,11 +195,7 @@ fn main() {
                 .position(|a| a == "--cache-dir")
                 .and_then(|i| args.get(i + 1))
                 .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    PathBuf::from(".chartcode")
-                        .join("benchmarks")
-                        .join("repos")
-                });
+                .unwrap_or_else(|| PathBuf::from(".chartcode").join("benchmarks").join("repos"));
             let case_filter = args
                 .iter()
                 .position(|a| a == "--case")
@@ -224,18 +236,29 @@ fn main() {
             let mut lines = Vec::new();
 
             // Build: entity_name → (type, ref_count, files)
-            let mut refs: std::collections::HashMap<String, (String, usize, std::collections::HashSet<String>)> =
-                std::collections::HashMap::new();
+            let mut refs: std::collections::HashMap<
+                String,
+                (String, usize, std::collections::HashSet<String>),
+            > = std::collections::HashMap::new();
 
             for node in kg.all_nodes() {
-                if matches!(node.node_type.as_str(), "Function" | "Method" | "Struct" | "Field" | "Enum" | "Trait" | "Const") {
+                if matches!(
+                    node.node_type.as_str(),
+                    "Function" | "Method" | "Struct" | "Field" | "Enum" | "Trait" | "Const"
+                ) {
                     let name = if node.name.contains('.') {
-                        node.name.split('.').last().unwrap_or(&node.name).to_string()
+                        node.name
+                            .split('.')
+                            .last()
+                            .unwrap_or(&node.name)
+                            .to_string()
                     } else {
                         node.name.clone()
                     };
                     if name.len() >= 3 {
-                        refs.entry(name).or_insert_with(|| (node.node_type.clone(), 0, std::collections::HashSet::new()));
+                        refs.entry(name).or_insert_with(|| {
+                            (node.node_type.clone(), 0, std::collections::HashSet::new())
+                        });
                     }
                 }
             }
@@ -246,7 +269,11 @@ fn main() {
             // Iterate edges via neighbors for each entity
             for node in kg.all_nodes() {
                 let name = if node.name.contains('.') {
-                    node.name.split('.').last().unwrap_or(&node.name).to_string()
+                    node.name
+                        .split('.')
+                        .last()
+                        .unwrap_or(&node.name)
+                        .to_string()
                 } else {
                     node.name.clone()
                 };
@@ -271,7 +298,8 @@ fn main() {
 
             for (name, (etype, count, files)) in &refs {
                 if *count > 0 {
-                    let files_str: String = files.iter().take(10).cloned().collect::<Vec<_>>().join(",");
+                    let files_str: String =
+                        files.iter().take(10).cloned().collect::<Vec<_>>().join(",");
                     lines.push(format!("{}|{}|{}|{}", name, etype, count, files_str));
                 }
             }
@@ -280,7 +308,11 @@ fn main() {
                 eprintln!("Failed to write index: {}", e);
                 std::process::exit(1);
             });
-            eprintln!("Index built: {} entries → {}", lines.len(), idx_path.display());
+            eprintln!(
+                "Index built: {} entries → {}",
+                lines.len(),
+                idx_path.display()
+            );
         }
         "quick-impact" => {
             // Fast impact analysis using .idx file (no KG load)
@@ -305,7 +337,10 @@ fn main() {
                 v.clone()
             };
 
-            let old_string = input.get("old_string").and_then(|s| s.as_str()).unwrap_or("");
+            let old_string = input
+                .get("old_string")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
             if old_string.is_empty() {
                 std::process::exit(0);
             }
@@ -326,7 +361,12 @@ fn main() {
                 if parts.len() >= 4 {
                     let name = parts[0];
                     if name.len() >= 3 && old_string.contains(name) {
-                        hits.push((name.to_string(), parts[1].to_string(), parts[2].to_string(), parts[3].to_string()));
+                        hits.push((
+                            name.to_string(),
+                            parts[1].to_string(),
+                            parts[2].to_string(),
+                            parts[3].to_string(),
+                        ));
                     }
                 }
             }
@@ -391,8 +431,8 @@ fn main() {
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut input_json)
                 .expect("Failed to read stdin");
 
-            let input: autoclaw::reconcile::ReconcileInput =
-                serde_json::from_str(&input_json).unwrap_or_else(|e| {
+            let input: autoclaw::reconcile::ReconcileInput = serde_json::from_str(&input_json)
+                .unwrap_or_else(|e| {
                     eprintln!("Invalid JSON input: {}", e);
                     std::process::exit(1);
                 });
@@ -416,7 +456,9 @@ fn main() {
         }
         "tick" => {
             if args.len() < 3 {
-                eprintln!("Usage: chartcode tick <transcript_path> [--snapshot-every N] [--threshold N] [--window N]");
+                eprintln!(
+                    "Usage: chartcode tick <transcript_path> [--snapshot-every N] [--threshold N] [--window N]"
+                );
                 std::process::exit(1);
             }
             let transcript = &args[2];
@@ -462,14 +504,19 @@ fn main() {
                 }
                 autoclaw::tick::TickAction::Extract => {
                     // Signal extraction needed — exit 1 triggers extract-and-compact.sh
-                    eprintln!("tick: extraction triggered ({}% context used)", result.used_pct);
+                    eprintln!(
+                        "tick: extraction triggered ({}% context used)",
+                        result.used_pct
+                    );
                     std::process::exit(1);
                 }
             }
         }
         "monitor" => {
             if args.len() < 3 {
-                eprintln!("Usage: chartcode monitor <transcript_path> [--threshold N] [--window N]");
+                eprintln!(
+                    "Usage: chartcode monitor <transcript_path> [--threshold N] [--window N]"
+                );
                 std::process::exit(1);
             }
             let transcript = &args[2];
@@ -494,7 +541,10 @@ fn main() {
                 Ok(result) => {
                     println!(
                         r#"{{"used_pct":{},"used_tokens":{},"window_size":{},"should_extract":{}}}"#,
-                        result.used_pct, result.used_tokens, result.window_size, result.should_extract
+                        result.used_pct,
+                        result.used_tokens,
+                        result.window_size,
+                        result.should_extract
                     );
                     if result.should_extract {
                         std::process::exit(1);
@@ -713,7 +763,12 @@ fn cmd_recent(path: &PathBuf) {
     }
     println!("Recent entities:");
     for node in recent {
-        println!("  {} ({}) - {}", node.name, node.node_type, truncate(&node.definition, 60));
+        println!(
+            "  {} ({}) - {}",
+            node.name,
+            node.node_type,
+            truncate(&node.definition, 60)
+        );
     }
 }
 

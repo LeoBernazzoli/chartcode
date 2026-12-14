@@ -131,19 +131,13 @@ impl KnowledgeGraph {
 
         // Index by name
         let norm = node.normalized_name();
-        self.index_by_name
-            .entry(norm)
-            .or_default()
-            .push(id);
+        self.index_by_name.entry(norm).or_default().push(id);
 
         // Index aliases
         for alias in &node.aliases {
             let norm_alias = alias.trim().to_lowercase();
             if !norm_alias.is_empty() {
-                self.index_by_name
-                    .entry(norm_alias)
-                    .or_default()
-                    .push(id);
+                self.index_by_name.entry(norm_alias).or_default().push(id);
             }
         }
 
@@ -170,13 +164,11 @@ impl KnowledgeGraph {
         }
 
         // 2. Try common variants: singular/plural
-        let variants = [
-            if norm.ends_with('s') {
-                norm[..norm.len()-1].to_string()
-            } else {
-                format!("{}s", norm)
-            },
-        ];
+        let variants = [if norm.ends_with('s') {
+            norm[..norm.len() - 1].to_string()
+        } else {
+            format!("{}s", norm)
+        }];
         for variant in &variants {
             if let Some(ids) = self.index_by_name.get(variant.as_str()) {
                 if let Some(id) = ids.first() {
@@ -262,9 +254,7 @@ impl KnowledgeGraph {
         // Remove all code entities for this file
         let to_remove: Vec<NodeId> = self
             .all_nodes()
-            .filter(|n| {
-                matches!(&n.source, Source::CodeAnalysis { file } if file == file_path)
-            })
+            .filter(|n| matches!(&n.source, Source::CodeAnalysis { file } if file == file_path))
             .map(|n| n.id)
             .collect();
         for id in to_remove {
@@ -296,9 +286,7 @@ impl KnowledgeGraph {
         // Remove old code entities for this file
         let to_remove: Vec<NodeId> = self
             .all_nodes()
-            .filter(|n| {
-                matches!(&n.source, Source::CodeAnalysis { file } if file == file_path)
-            })
+            .filter(|n| matches!(&n.source, Source::CodeAnalysis { file } if file == file_path))
             .map(|n| n.id)
             .collect();
         for id in to_remove {
@@ -306,14 +294,12 @@ impl KnowledgeGraph {
         }
 
         // Remove old reference edges FROM this file
-        self.edges.retain(|e| {
-            !matches!(&e.source, Source::CodeAnalysis { file } if file == file_path)
-        });
+        self.edges
+            .retain(|e| !matches!(&e.source, Source::CodeAnalysis { file } if file == file_path));
         self.rebuild_adjacency();
 
         // Parse with v2 (entities + references)
-        let (entities, references) =
-            crate::treesitter::parse_rust_code_v2(source_code, file_path);
+        let (entities, references) = crate::treesitter::parse_rust_code_v2(source_code, file_path);
 
         // Add entities as nodes
         for entity in entities {
@@ -353,13 +339,16 @@ impl KnowledgeGraph {
         // Add references as edges: file → target entity
         for reference in references {
             // Try exact lookup first, then try matching "Parent.field" pattern
-            let target = self.lookup(&reference.target_name).map(|n| n.id).or_else(|| {
-                // For field references like "hashed_password", search for "*.hashed_password"
-                let suffix = format!(".{}", reference.target_name);
-                self.all_nodes()
-                    .find(|n| n.name.ends_with(&suffix))
-                    .map(|n| n.id)
-            });
+            let target = self
+                .lookup(&reference.target_name)
+                .map(|n| n.id)
+                .or_else(|| {
+                    // For field references like "hashed_password", search for "*.hashed_password"
+                    let suffix = format!(".{}", reference.target_name);
+                    self.all_nodes()
+                        .find(|n| n.name.ends_with(&suffix))
+                        .map(|n| n.id)
+                });
             if let Some(target_id) = target {
                 if file_node_id != 0 && file_node_id != target_id {
                     let ref_type_str = match reference.ref_type {
@@ -433,11 +422,7 @@ impl KnowledgeGraph {
     pub fn nodes_by_type(&self, type_name: &str) -> Vec<&Node> {
         self.index_by_type
             .get(type_name)
-            .map(|ids| {
-                ids.iter()
-                    .filter_map(|id| self.nodes.get(id))
-                    .collect()
-            })
+            .map(|ids| ids.iter().filter_map(|id| self.nodes.get(id)).collect())
             .unwrap_or_default()
     }
 
@@ -474,9 +459,10 @@ impl KnowledgeGraph {
                     existing.confidence = edge.confidence;
                 }
                 for ev in &edge.evidence {
-                    let already = existing.evidence.iter().any(|e| {
-                        e.text_snippet == ev.text_snippet
-                    });
+                    let already = existing
+                        .evidence
+                        .iter()
+                        .any(|e| e.text_snippet == ev.text_snippet);
                     if !already {
                         existing.evidence.push(ev.clone());
                     }
@@ -556,7 +542,7 @@ impl KnowledgeGraph {
                     nodes: Vec::new(),
                     edges: Vec::new(),
                     length: 0,
-                }
+                };
             }
         };
         let to_node = match self.lookup(to_name) {
@@ -567,7 +553,7 @@ impl KnowledgeGraph {
                     nodes: Vec::new(),
                     edges: Vec::new(),
                     length: 0,
-                }
+                };
             }
         };
 
@@ -649,10 +635,7 @@ impl KnowledgeGraph {
         let node = self.lookup(name)?;
         let relations = self.neighbors(node.id);
         let evidence = node.evidence.clone();
-        let related_topics: Vec<String> = relations
-            .iter()
-            .map(|n| n.node.name.clone())
-            .collect();
+        let related_topics: Vec<String> = relations.iter().map(|n| n.node.name.clone()).collect();
 
         Some(ExploreResult {
             entity: node.clone(),
@@ -728,9 +711,7 @@ impl KnowledgeGraph {
                         }
                         for alias in &entity.aliases {
                             let norm = alias.trim().to_lowercase();
-                            if !norm.is_empty()
-                                && !node.all_names_normalized().contains(&norm)
-                            {
+                            if !norm.is_empty() && !node.all_names_normalized().contains(&norm) {
                                 node.aliases.push(alias.clone());
                                 self.index_by_name
                                     .entry(norm)
@@ -762,7 +743,9 @@ impl KnowledgeGraph {
                             report.added += 1;
                         }
                         Err(e) => {
-                            report.errors.push(format!("entity '{}': {}", entity.name, e));
+                            report
+                                .errors
+                                .push(format!("entity '{}': {}", entity.name, e));
                             report.rejected += 1;
                         }
                     }
@@ -781,20 +764,18 @@ impl KnowledgeGraph {
             let from_id = match self.resolve_entity_name(&relation.source, &name_to_id) {
                 Some(id) => id,
                 None => {
-                    report.errors.push(format!(
-                        "relation source '{}' not found",
-                        relation.source
-                    ));
+                    report
+                        .errors
+                        .push(format!("relation source '{}' not found", relation.source));
                     continue;
                 }
             };
             let to_id = match self.resolve_entity_name(&relation.target, &name_to_id) {
                 Some(id) => id,
                 None => {
-                    report.errors.push(format!(
-                        "relation target '{}' not found",
-                        relation.target
-                    ));
+                    report
+                        .errors
+                        .push(format!("relation target '{}' not found", relation.target));
                     continue;
                 }
             };
@@ -819,9 +800,10 @@ impl KnowledgeGraph {
                     }
                 }
                 Err(e) => {
-                    report
-                        .errors
-                        .push(format!("edge '{}'->'{}': {}", relation.source, relation.target, e));
+                    report.errors.push(format!(
+                        "edge '{}'->'{}': {}",
+                        relation.source, relation.target, e
+                    ));
                 }
             }
         }
@@ -841,7 +823,9 @@ impl KnowledgeGraph {
             connected.insert(edge.from);
             connected.insert(edge.to);
         }
-        let orphan_ids: Vec<NodeId> = self.nodes.keys()
+        let orphan_ids: Vec<NodeId> = self
+            .nodes
+            .keys()
             .filter(|id| !connected.contains(id))
             .copied()
             .collect();
@@ -851,7 +835,9 @@ impl KnowledgeGraph {
         }
 
         // Collect all node info
-        let all_nodes: Vec<(NodeId, String, String)> = self.nodes.iter()
+        let all_nodes: Vec<(NodeId, String, String)> = self
+            .nodes
+            .iter()
             .map(|(id, n)| (*id, n.name.to_lowercase(), n.definition.to_lowercase()))
             .collect();
 
@@ -871,7 +857,8 @@ impl KnowledgeGraph {
                 }
 
                 // Direction 1: orphan definition mentions other entity
-                if other_name.len() >= 4 && !orphan_def_lower.is_empty()
+                if other_name.len() >= 4
+                    && !orphan_def_lower.is_empty()
                     && orphan_def_lower.contains(other_name.as_str())
                 {
                     new_edges.push((orphan_id, *other_id));
@@ -879,7 +866,8 @@ impl KnowledgeGraph {
                 }
 
                 // Direction 2: other entity's definition mentions orphan name
-                if orphan_name_lower.len() >= 4 && !other_def.is_empty()
+                if orphan_name_lower.len() >= 4
+                    && !other_def.is_empty()
                     && other_def.contains(orphan_name_lower.as_str())
                 {
                     new_edges.push((*other_id, orphan_id));
@@ -889,7 +877,9 @@ impl KnowledgeGraph {
 
         let mut count = 0;
         for (from, to) in new_edges {
-            let source = self.nodes.get(&from)
+            let source = self
+                .nodes
+                .get(&from)
                 .map(|n| n.source.clone())
                 .unwrap_or(Source::Inferred);
             let edge = Edge::new(0, from, to, "mentions".to_string(), 0.5, source);
@@ -906,7 +896,9 @@ impl KnowledgeGraph {
     /// Returns the number of new connections.
     pub fn discover_connections(&mut self) -> usize {
         // Collect all entity names with their IDs (min 4 chars to avoid noise)
-        let name_entries: Vec<(String, NodeId)> = self.nodes.iter()
+        let name_entries: Vec<(String, NodeId)> = self
+            .nodes
+            .iter()
             .filter(|(_, n)| n.name.len() >= 4)
             .map(|(id, n)| (n.name.to_lowercase(), *id))
             .collect();
@@ -939,7 +931,9 @@ impl KnowledgeGraph {
 
         let mut count = 0;
         for (from, to) in new_edges {
-            let source = self.nodes.get(&from)
+            let source = self
+                .nodes
+                .get(&from)
                 .map(|n| n.source.clone())
                 .unwrap_or(Source::Inferred);
             let edge = Edge::new(0, from, to, "mentions".to_string(), 0.5, source);
@@ -960,7 +954,9 @@ impl KnowledgeGraph {
         }
         let orphan_count = total_nodes - connected.len();
 
-        let related_to_count = self.edges.iter()
+        let related_to_count = self
+            .edges
+            .iter()
             .filter(|e| e.relation_type.to_lowercase() == "related_to")
             .count();
         let total_edges = self.edges.len();
@@ -975,8 +971,16 @@ impl KnowledgeGraph {
             total_nodes,
             total_edges,
             orphan_count,
-            orphan_ratio: if total_nodes > 0 { orphan_count as f64 / total_nodes as f64 } else { 0.0 },
-            related_to_ratio: if total_edges > 0 { related_to_count as f64 / total_edges as f64 } else { 0.0 },
+            orphan_ratio: if total_nodes > 0 {
+                orphan_count as f64 / total_nodes as f64
+            } else {
+                0.0
+            },
+            related_to_ratio: if total_edges > 0 {
+                related_to_count as f64 / total_edges as f64
+            } else {
+                0.0
+            },
             avg_degree,
             documents: self.documents.len(),
         }
@@ -1082,16 +1086,68 @@ mod tests {
     fn sample_graph() -> KnowledgeGraph {
         let mut kg = KnowledgeGraph::new();
 
-        let n1 = Node::new(0, "Marco Bianchi".into(), "person".into(), "Project manager".into(), 0.9, Source::Document { name: "report.pdf".into(), page: Some(1) });
-        let n2 = Node::new(0, "Project Alpha".into(), "project".into(), "Main project".into(), 0.85, Source::Document { name: "report.pdf".into(), page: Some(2) });
-        let n3 = Node::new(0, "Budget Q3".into(), "metric".into(), "Q3 budget allocation".into(), 0.8, Source::Document { name: "finance.pdf".into(), page: Some(5) });
+        let n1 = Node::new(
+            0,
+            "Marco Bianchi".into(),
+            "person".into(),
+            "Project manager".into(),
+            0.9,
+            Source::Document {
+                name: "report.pdf".into(),
+                page: Some(1),
+            },
+        );
+        let n2 = Node::new(
+            0,
+            "Project Alpha".into(),
+            "project".into(),
+            "Main project".into(),
+            0.85,
+            Source::Document {
+                name: "report.pdf".into(),
+                page: Some(2),
+            },
+        );
+        let n3 = Node::new(
+            0,
+            "Budget Q3".into(),
+            "metric".into(),
+            "Q3 budget allocation".into(),
+            0.8,
+            Source::Document {
+                name: "finance.pdf".into(),
+                page: Some(5),
+            },
+        );
 
         let id1 = kg.add_node(n1).unwrap();
         let id2 = kg.add_node(n2).unwrap();
         let id3 = kg.add_node(n3).unwrap();
 
-        kg.add_edge(Edge::new(0, id1, id2, "works_on".into(), 0.9, Source::Document { name: "report.pdf".into(), page: Some(1) })).unwrap();
-        kg.add_edge(Edge::new(0, id2, id3, "has_budget".into(), 0.85, Source::Document { name: "finance.pdf".into(), page: Some(5) })).unwrap();
+        kg.add_edge(Edge::new(
+            0,
+            id1,
+            id2,
+            "works_on".into(),
+            0.9,
+            Source::Document {
+                name: "report.pdf".into(),
+                page: Some(1),
+            },
+        ))
+        .unwrap();
+        kg.add_edge(Edge::new(
+            0,
+            id2,
+            id3,
+            "has_budget".into(),
+            0.85,
+            Source::Document {
+                name: "finance.pdf".into(),
+                page: Some(5),
+            },
+        ))
+        .unwrap();
 
         kg
     }
@@ -1107,8 +1163,15 @@ mod tests {
     #[test]
     fn test_lookup_plural_singular() {
         let mut kg = KnowledgeGraph::new();
-        kg.add_node(Node::new(0, "Neural Networks".into(), "concept".into(),
-            "test".into(), 0.9, Source::Memory)).unwrap();
+        kg.add_node(Node::new(
+            0,
+            "Neural Networks".into(),
+            "concept".into(),
+            "test".into(),
+            0.9,
+            Source::Memory,
+        ))
+        .unwrap();
 
         // Singular matches plural
         assert!(kg.lookup("neural network").is_some());
@@ -1119,8 +1182,15 @@ mod tests {
     #[test]
     fn test_lookup_substring() {
         let mut kg = KnowledgeGraph::new();
-        kg.add_node(Node::new(0, "Cell Division Process".into(), "concept".into(),
-            "test".into(), 0.9, Source::Memory)).unwrap();
+        kg.add_node(Node::new(
+            0,
+            "Cell Division Process".into(),
+            "concept".into(),
+            "test".into(),
+            0.9,
+            Source::Memory,
+        ))
+        .unwrap();
 
         // Substring match
         assert!(kg.lookup("cell division").is_some());
@@ -1159,7 +1229,14 @@ mod tests {
     #[test]
     fn test_path_not_found() {
         let mut kg = sample_graph();
-        let n4 = Node::new(0, "Isolated Node".into(), "concept".into(), "Not connected".into(), 0.5, Source::Memory);
+        let n4 = Node::new(
+            0,
+            "Isolated Node".into(),
+            "concept".into(),
+            "Not connected".into(),
+            0.5,
+            Source::Memory,
+        );
         kg.add_node(n4).unwrap();
         let path = kg.path("Marco Bianchi", "Isolated Node");
         assert!(!path.found);
@@ -1182,10 +1259,14 @@ mod tests {
                 ExtractedEntity {
                     name: "Marco Bianchi".into(), // should merge
                     entity_type: "person".into(),
-                    definition: "Senior project manager at ACME Corp with 10 years experience".into(),
+                    definition: "Senior project manager at ACME Corp with 10 years experience"
+                        .into(),
                     aliases: vec!["M. Bianchi".into()],
                     confidence: 0.95,
-                    source: Source::Document { name: "org.pdf".into(), page: Some(1) },
+                    source: Source::Document {
+                        name: "org.pdf".into(),
+                        page: Some(1),
+                    },
                     evidence: vec![],
                 },
                 ExtractedEntity {
@@ -1194,20 +1275,24 @@ mod tests {
                     definition: "Lead developer".into(),
                     aliases: vec![],
                     confidence: 0.9,
-                    source: Source::Document { name: "org.pdf".into(), page: Some(2) },
+                    source: Source::Document {
+                        name: "org.pdf".into(),
+                        page: Some(2),
+                    },
                     evidence: vec![],
                 },
             ],
-            relations: vec![
-                ExtractedRelation {
-                    source: "Sara Verdi".into(),
-                    target: "Project Alpha".into(),
-                    relation_type: "works_on".into(),
-                    confidence: 0.85,
-                    source_ref: Source::Document { name: "org.pdf".into(), page: Some(2) },
-                    evidence: vec![],
+            relations: vec![ExtractedRelation {
+                source: "Sara Verdi".into(),
+                target: "Project Alpha".into(),
+                relation_type: "works_on".into(),
+                confidence: 0.85,
+                source_ref: Source::Document {
+                    name: "org.pdf".into(),
+                    page: Some(2),
                 },
-            ],
+                evidence: vec![],
+            }],
         };
 
         let report = kg.ingest(&extraction);
@@ -1238,8 +1323,17 @@ mod tests {
         let alpha = kg.lookup("Project Alpha").unwrap().id;
 
         // Try adding duplicate edge (same from, to, relation_type)
-        let dup = Edge::new(0, marco, alpha, "works_on".into(), 0.95,
-            Source::Document { name: "new.pdf".into(), page: Some(3) });
+        let dup = Edge::new(
+            0,
+            marco,
+            alpha,
+            "works_on".into(),
+            0.95,
+            Source::Document {
+                name: "new.pdf".into(),
+                page: Some(3),
+            },
+        );
         let result = kg.add_edge(dup);
         assert!(result.is_ok());
         // Edge count should NOT increase (deduped)
@@ -1290,22 +1384,26 @@ mod tests {
     fn test_definition_merge_by_confidence() {
         let mut kg = KnowledgeGraph::new();
 
-        let n1 = Node::new(0, "AI".into(), "concept".into(),
-            "Short def".into(), 0.7, Source::Memory);
+        let n1 = Node::new(
+            0,
+            "AI".into(),
+            "concept".into(),
+            "Short def".into(),
+            0.7,
+            Source::Memory,
+        );
         kg.add_node(n1).unwrap();
 
         let extraction = ExtractionResult {
-            entities: vec![
-                ExtractedEntity {
-                    name: "AI".into(),
-                    entity_type: "concept".into(),
-                    definition: "Better definition from higher confidence source".into(),
-                    aliases: vec![],
-                    confidence: 0.95,
-                    source: Source::Memory,
-                    evidence: vec![],
-                },
-            ],
+            entities: vec![ExtractedEntity {
+                name: "AI".into(),
+                entity_type: "concept".into(),
+                definition: "Better definition from higher confidence source".into(),
+                aliases: vec![],
+                confidence: 0.95,
+                source: Source::Memory,
+                evidence: vec![],
+            }],
             relations: vec![],
         };
 
@@ -1326,7 +1424,10 @@ mod tests {
         assert!(kg.lookup("old_function").is_some());
 
         // Reindex with new code — old entities should be gone
-        kg.reindex_file("src/test.rs", "fn new_function() -> String { String::new() }");
+        kg.reindex_file(
+            "src/test.rs",
+            "fn new_function() -> String { String::new() }",
+        );
         assert!(kg.lookup("old_function").is_none());
         assert!(kg.lookup("new_function").is_some());
     }

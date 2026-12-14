@@ -241,11 +241,13 @@ pub fn generate_file_rule(kg: &KnowledgeGraph, file_path: &str) -> String {
             .filter(|e| e.node_type == "Field" && e.name.starts_with(&prefix))
         {
             let field_short = field.name.strip_prefix(&prefix).unwrap_or(&field.name);
-            let reads = kg.references_to(&field.name)
+            let reads = kg
+                .references_to(&field.name)
                 .iter()
                 .filter(|r| r.ref_type == crate::treesitter::RefType::ReadsField)
                 .count();
-            let writes = kg.references_to(&field.name)
+            let writes = kg
+                .references_to(&field.name)
                 .iter()
                 .filter(|r| r.ref_type == crate::treesitter::RefType::WritesField)
                 .count();
@@ -264,14 +266,19 @@ pub fn generate_file_rule(kg: &KnowledgeGraph, file_path: &str) -> String {
         for f in functions.iter().take(10) {
             let refs_in = kg.inbound_reference_count(&f.name);
             if refs_in > 0 {
-                output.push_str(&format!("{} ({}): {} refs IN\n", f.name, f.node_type, refs_in));
+                output.push_str(&format!(
+                    "{} ({}): {} refs IN\n",
+                    f.name, f.node_type, refs_in
+                ));
             }
         }
     }
 
     // Imperative instructions
     if !structs.is_empty() {
-        output.push_str("\nSE MODIFICHI STRUCT: chartcode impact <nome> per vedere tutti i riferimenti\n");
+        output.push_str(
+            "\nSE MODIFICHI STRUCT: chartcode impact <nome> per vedere tutti i riferimenti\n",
+        );
     }
     if !functions.is_empty() {
         output.push_str("SE RINOMINI FUNZIONE: chartcode impact <nome> prima di procedere\n");

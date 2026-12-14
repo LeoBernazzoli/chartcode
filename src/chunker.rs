@@ -132,7 +132,9 @@ fn split_sentences(text: &str) -> Vec<(usize, usize)> {
             }
             start = end;
             // Skip whitespace
-            while start < len && (bytes[start] == b' ' || bytes[start] == b'\n' || bytes[start] == b'\r') {
+            while start < len
+                && (bytes[start] == b' ' || bytes[start] == b'\n' || bytes[start] == b'\r')
+            {
                 start += 1;
             }
             i = start;
@@ -174,7 +176,11 @@ mod tests {
     fn test_multiple_chunks() {
         let text = "This is the first sentence with enough content to be detected properly. This is the second sentence which also has plenty of words in it. The third sentence continues with more detailed information about the topic. Finally the fourth sentence wraps up the entire paragraph nicely.";
         let chunks = chunk_text(text, 100, 30);
-        assert!(chunks.len() >= 2, "Expected at least 2 chunks, got {}", chunks.len());
+        assert!(
+            chunks.len() >= 2,
+            "Expected at least 2 chunks, got {}",
+            chunks.len()
+        );
         for chunk in &chunks {
             assert!(!chunk.text.is_empty());
         }
@@ -192,7 +198,12 @@ mod tests {
     #[test]
     fn test_overlap_has_shared_content() {
         let sentences: Vec<String> = (0..10)
-            .map(|i| format!("This is sentence number {} with some extra content to fill space here.", i))
+            .map(|i| {
+                format!(
+                    "This is sentence number {} with some extra content to fill space here.",
+                    i
+                )
+            })
             .collect();
         let text = sentences.join(" ");
 

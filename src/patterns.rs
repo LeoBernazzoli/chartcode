@@ -81,11 +81,7 @@ pub fn format_impact_report(entity: &str, patterns: &[ReferencePattern]) -> Stri
         let files_str = if p.total_files <= 5 {
             p.example_files.join(", ")
         } else {
-            format!(
-                "{} +{}",
-                p.example_files[..3].join(", "),
-                p.total_files - 3
-            )
+            format!("{} +{}", p.example_files[..3].join(", "), p.total_files - 3)
         };
         output.push_str(&format!("  {}x {} — {}\n", p.count, p.pattern, files_str));
     }
@@ -128,8 +124,16 @@ mod tests {
         ];
         let patterns = group_by_pattern(&refs);
         assert_eq!(patterns.len(), 2);
-        assert!(patterns.iter().any(|p| p.pattern.contains("reads") && p.count == 2));
-        assert!(patterns.iter().any(|p| p.pattern.contains("writes") && p.count == 1));
+        assert!(
+            patterns
+                .iter()
+                .any(|p| p.pattern.contains("reads") && p.count == 2)
+        );
+        assert!(
+            patterns
+                .iter()
+                .any(|p| p.pattern.contains("writes") && p.count == 1)
+        );
     }
 
     #[test]
@@ -162,7 +166,10 @@ mod tests {
             make_ref("d.rs", "field", RefType::ReadsField),
         ];
         let patterns = group_by_pattern(&refs);
-        assert!(patterns[0].count >= patterns[1].count, "Should be sorted by count desc");
+        assert!(
+            patterns[0].count >= patterns[1].count,
+            "Should be sorted by count desc"
+        );
     }
 
     #[test]

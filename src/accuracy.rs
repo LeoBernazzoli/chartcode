@@ -1,6 +1,6 @@
+use crate::KnowledgeGraph;
 use crate::config::GraphocodeConfig;
 use crate::impact::reference_files_for_entity;
-use crate::KnowledgeGraph;
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -77,9 +77,10 @@ pub fn load_benchmark_suite(bench_dir: &Path) -> Result<BenchmarkSuite, String> 
     let repos_path = bench_dir.join("repos.toml");
     let repos_content = std::fs::read_to_string(&repos_path)
         .map_err(|e| format!("failed to read {}: {}", repos_path.display(), e))?;
-    let mut repositories: Vec<BenchmarkRepository> = toml::from_str::<RepositoriesFile>(&repos_content)
-        .map_err(|e| format!("failed to parse {}: {}", repos_path.display(), e))?
-        .repositories;
+    let mut repositories: Vec<BenchmarkRepository> =
+        toml::from_str::<RepositoriesFile>(&repos_content)
+            .map_err(|e| format!("failed to parse {}: {}", repos_path.display(), e))?
+            .repositories;
     repositories.sort_by(|a, b| a.name.cmp(&b.name));
 
     let cases_dir = bench_dir.join("cases");
@@ -106,19 +107,19 @@ pub fn load_benchmark_suite(bench_dir: &Path) -> Result<BenchmarkSuite, String> 
     }
     cases.sort_by(|a, b| a.name.cmp(&b.name));
 
-    Ok(BenchmarkSuite { repositories, cases })
+    Ok(BenchmarkSuite {
+        repositories,
+        cases,
+    })
 }
 
 pub fn compute_accuracy_metrics(
     predicted: &BTreeSet<String>,
     expected: &BTreeSet<String>,
 ) -> AccuracyMetrics {
-    let true_positive_files: BTreeSet<String> =
-        predicted.intersection(expected).cloned().collect();
-    let false_positive_files: BTreeSet<String> =
-        predicted.difference(expected).cloned().collect();
-    let false_negative_files: BTreeSet<String> =
-        expected.difference(predicted).cloned().collect();
+    let true_positive_files: BTreeSet<String> = predicted.intersection(expected).cloned().collect();
+    let false_positive_files: BTreeSet<String> = predicted.difference(expected).cloned().collect();
+    let false_negative_files: BTreeSet<String> = expected.difference(predicted).cloned().collect();
 
     let true_positives = true_positive_files.len();
     let false_positives = false_positive_files.len();
@@ -168,7 +169,11 @@ pub fn run_benchmark_suite(
     let selected_cases: Vec<BenchmarkCase> = suite
         .cases
         .into_iter()
-        .filter(|case| case_filter.map(|filter| case.name == filter).unwrap_or(true))
+        .filter(|case| {
+            case_filter
+                .map(|filter| case.name == filter)
+                .unwrap_or(true)
+        })
         .collect();
 
     if selected_cases.is_empty() {
@@ -183,9 +188,12 @@ pub fn run_benchmark_suite(
     let mut results = Vec::new();
 
     for case in selected_cases {
-        let repo = repositories
-            .get(&case.repo)
-            .ok_or_else(|| format!("benchmark repo '{}' not found for case '{}'", case.repo, case.name))?;
+        let repo = repositories.get(&case.repo).ok_or_else(|| {
+            format!(
+                "benchmark repo '{}' not found for case '{}'",
+                case.repo, case.name
+            )
+        })?;
 
         let checkout_path = match checkout_cache.get(&repo.name) {
             Some(path) => path.clone(),
@@ -228,7 +236,10 @@ pub fn run_benchmark_suite(
     }
 
     let summary = summarize_results(&results);
-    Ok(BenchmarkRunResult { cases: results, summary })
+    Ok(BenchmarkRunResult {
+        cases: results,
+        summary,
+    })
 }
 
 pub fn format_benchmark_report(result: &BenchmarkRunResult) -> String {
@@ -294,9 +305,18 @@ fn safe_ratio(numerator: usize, denominator: usize) -> f64 {
 }
 
 fn summarize_results(results: &[BenchmarkCaseResult]) -> BenchmarkSummary {
-    let true_positives: usize = results.iter().map(|result| result.metrics.true_positives).sum();
-    let false_positives: usize = results.iter().map(|result| result.metrics.false_positives).sum();
-    let false_negatives: usize = results.iter().map(|result| result.metrics.false_negatives).sum();
+    let true_positives: usize = results
+        .iter()
+        .map(|result| result.metrics.true_positives)
+        .sum();
+    let false_positives: usize = results
+        .iter()
+        .map(|result| result.metrics.false_positives)
+        .sum();
+    let false_negatives: usize = results
+        .iter()
+        .map(|result| result.metrics.false_negatives)
+        .sum();
     let precision = safe_ratio(true_positives, true_positives + false_positives);
     let recall = safe_ratio(true_positives, true_positives + false_negatives);
     let f1 = if precision == 0.0 || recall == 0.0 {

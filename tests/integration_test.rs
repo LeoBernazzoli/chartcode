@@ -6,8 +6,8 @@ use autoclaw::graph::KnowledgeGraph;
 use autoclaw::impact::{impact_analysis, impact_from_diff, impact_from_diff_v2};
 use autoclaw::model::*;
 use autoclaw::reconcile::{
-    garbage_collect, reconcile, NewFact, PromotionEntry, ReconcileInput, RelationEntry,
-    SupersededEntry,
+    NewFact, PromotionEntry, ReconcileInput, RelationEntry, SupersededEntry, garbage_collect,
+    reconcile,
 };
 use autoclaw::relevant::find_relevant;
 use autoclaw::snapshot::extract_heuristic;
@@ -205,7 +205,10 @@ fn test_full_pipeline() {
     // 14. Heuristic snapshot extraction
     let text = "We decided to use MessagePack for storage because it's compact. The bug was caused by incorrect serialization of Option fields.";
     let facts = extract_heuristic(text);
-    assert!(!facts.is_empty(), "Should extract facts from conversation text");
+    assert!(
+        !facts.is_empty(),
+        "Should extract facts from conversation text"
+    );
 }
 
 /// Test that tree-sitter can parse our actual codebase
@@ -217,12 +220,24 @@ fn test_parse_own_codebase() {
     // Should find KnowledgeGraph struct
     assert!(entities.iter().any(|e| e.name == "KnowledgeGraph"));
     // Should find methods
-    assert!(entities.iter().any(|e| e.name == "add_node" && e.entity_type == "Method"));
-    assert!(entities.iter().any(|e| e.name == "lookup" && e.entity_type == "Method"));
+    assert!(
+        entities
+            .iter()
+            .any(|e| e.name == "add_node" && e.entity_type == "Method")
+    );
+    assert!(
+        entities
+            .iter()
+            .any(|e| e.name == "lookup" && e.entity_type == "Method")
+    );
     // Should find enums
     assert!(entities.iter().any(|e| e.name == "GraphError"));
     // Should have reasonable count
-    assert!(entities.len() > 20, "graph.rs should have 20+ entities, got {}", entities.len());
+    assert!(
+        entities.len() > 20,
+        "graph.rs should have 20+ entities, got {}",
+        entities.len()
+    );
 }
 
 /// Test bootstrap on the full project
@@ -233,7 +248,11 @@ fn test_bootstrap_full_project() {
 
     let (files, entities) = bootstrap::bootstrap_code(&mut kg, &config);
     assert!(files >= 10, "Should index 10+ .rs files, got {}", files);
-    assert!(entities >= 100, "Should find 100+ entities, got {}", entities);
+    assert!(
+        entities >= 100,
+        "Should find 100+ entities, got {}",
+        entities
+    );
 
     // Should find key types from our codebase
     assert!(kg.all_nodes().any(|n| n.name == "KnowledgeGraph"));
@@ -255,7 +274,11 @@ fn test_v2_full_pipeline() {
     let mut kg = autoclaw::load_or_create(&kg_path).unwrap();
     let config = GraphocodeConfig {
         sources: SourcesConfig {
-            code: vec!["src/tier.rs".into(), "src/model.rs".into(), "src/graph.rs".into()],
+            code: vec![
+                "src/tier.rs".into(),
+                "src/model.rs".into(),
+                "src/graph.rs".into(),
+            ],
             conversations: false,
             documents: vec![],
         },
@@ -264,20 +287,37 @@ fn test_v2_full_pipeline() {
     bootstrap::bootstrap(&mut kg, &config, std::path::Path::new("."));
 
     // 2. Verify reference edges exist
-    assert!(kg.stats().edge_count > 0, "Should have reference edges, got 0");
+    assert!(
+        kg.stats().edge_count > 0,
+        "Should have reference edges, got 0"
+    );
 
     // 3. Verify inbound references
     let node_refs = kg.inbound_reference_count("Node");
-    assert!(node_refs > 0, "Node should have inbound references, got {}", node_refs);
+    assert!(
+        node_refs > 0,
+        "Node should have inbound references, got {}",
+        node_refs
+    );
 
     // 4. Sync rules
     autoclaw::sync_rules::sync_rules(&kg, &rules_dir);
-    assert!(rules_dir.join("project-map.md").exists(), "project-map.md should exist");
-    assert!(rules_dir.join("decisions.md").exists(), "decisions.md should exist");
+    assert!(
+        rules_dir.join("project-map.md").exists(),
+        "project-map.md should exist"
+    );
+    assert!(
+        rules_dir.join("decisions.md").exists(),
+        "decisions.md should exist"
+    );
 
     // 5. Verify project-map contains reference counts
     let map = std::fs::read_to_string(rules_dir.join("project-map.md")).unwrap();
-    assert!(map.contains("refs IN"), "Project map should show ref counts: {}", map);
+    assert!(
+        map.contains("refs IN"),
+        "Project map should show ref counts: {}",
+        map
+    );
 
     // 6. Test pattern-grouped impact v2
     let impact = impact_from_diff_v2(
@@ -285,14 +325,23 @@ fn test_v2_full_pipeline() {
         r#"{"file_path":"src/model.rs","old_string":"pub struct Node","new_string":"pub struct GraphNode"}"#,
     );
     if !impact.is_empty() {
-        let json: serde_json::Value = serde_json::from_str(&impact)
-            .expect(&format!("Should be valid JSON: {}", impact));
+        let json: serde_json::Value =
+            serde_json::from_str(&impact).expect(&format!("Should be valid JSON: {}", impact));
         assert!(
-            json.pointer("/hookSpecificOutput/additionalContext").is_some(),
+            json.pointer("/hookSpecificOutput/additionalContext")
+                .is_some(),
             "Should have additionalContext"
         );
-        let ctx = json.pointer("/hookSpecificOutput/additionalContext").unwrap().as_str().unwrap();
-        assert!(ctx.contains("IMPACT"), "Report should contain IMPACT: {}", ctx);
+        let ctx = json
+            .pointer("/hookSpecificOutput/additionalContext")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(
+            ctx.contains("IMPACT"),
+            "Report should contain IMPACT: {}",
+            ctx
+        );
     }
 
     // 7. Save and reload
@@ -309,14 +358,17 @@ fn test_v2_rules_have_frontmatter() {
     let rules_dir = dir.path().join(".claude").join("rules");
 
     let mut kg = KnowledgeGraph::new();
-    kg.reindex_file_v2("src/model.rs", r#"
+    kg.reindex_file_v2(
+        "src/model.rs",
+        r#"
 pub struct Node {
     pub id: u64,
     pub confidence: f32,
     pub name: String,
     pub tier: u8,
 }
-"#);
+"#,
+    );
     kg.reindex_file_v2("src/graph.rs", "fn test(n: Node) { let c = n.confidence; }");
 
     autoclaw::sync_rules::sync_rules(&kg, &rules_dir);
@@ -329,9 +381,21 @@ pub struct Node {
         .expect("Should have a model rule file");
 
     let content = std::fs::read_to_string(model_rule.path()).unwrap();
-    assert!(content.contains("---"), "Should have YAML frontmatter: {}", content);
-    assert!(content.contains("paths:"), "Should have paths field: {}", content);
-    assert!(content.contains("src/model.rs"), "Should reference model.rs: {}", content);
+    assert!(
+        content.contains("---"),
+        "Should have YAML frontmatter: {}",
+        content
+    );
+    assert!(
+        content.contains("paths:"),
+        "Should have paths field: {}",
+        content
+    );
+    assert!(
+        content.contains("src/model.rs"),
+        "Should reference model.rs: {}",
+        content
+    );
 }
 
 /// Test that v2 bootstrap creates more edges than v1
@@ -349,5 +413,8 @@ fn test_v2_bootstrap_creates_edges() {
     bootstrap::bootstrap_code(&mut kg, &config);
 
     // tier.rs has functions that reference ImportanceTier — should create edges
-    assert!(kg.stats().edge_count > 0, "V2 bootstrap should create reference edges");
+    assert!(
+        kg.stats().edge_count > 0,
+        "V2 bootstrap should create reference edges"
+    );
 }

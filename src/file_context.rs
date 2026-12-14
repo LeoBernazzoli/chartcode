@@ -17,7 +17,10 @@ pub fn file_context(kg: &KnowledgeGraph, file_path: &str, budget: usize) -> Stri
     for node in kg.all_nodes() {
         if let Source::CodeAnalysis { ref file } = node.source {
             if file == file_path || file_path.ends_with(file) || file.ends_with(file_path) {
-                let line = format!("- **{}** ({}): {}\n", node.name, node.node_type, node.definition);
+                let line = format!(
+                    "- **{}** ({}): {}\n",
+                    node.name, node.node_type, node.definition
+                );
                 if total + line.len() > char_budget {
                     break;
                 }
@@ -32,8 +35,10 @@ pub fn file_context(kg: &KnowledgeGraph, file_path: &str, budget: usize) -> Stri
         match &node.source {
             Source::Conversation | Source::Document { .. } | Source::Memory => {
                 if node.name.contains(file_stem) || node.definition.contains(file_stem) {
-                    let line =
-                        format!("- **{}** ({}): {}\n", node.name, node.node_type, node.definition);
+                    let line = format!(
+                        "- **{}** ({}): {}\n",
+                        node.name, node.node_type, node.definition
+                    );
                     if total + line.len() > char_budget {
                         break;
                     }

@@ -2,7 +2,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::path::PathBuf;
 
-use crate::graph::{self, ExtractionResult, ExtractedEntity, ExtractedRelation};
+use crate::graph::{self, ExtractedEntity, ExtractedRelation, ExtractionResult};
 use crate::model::*;
 use crate::prompt;
 use crate::storage;
@@ -48,28 +48,60 @@ impl PyKnowledgeGraph {
             new_ontology.domain = domain.to_string();
         }
 
-        if let Some(types) = parsed.get("suggested_entity_types").and_then(|v| v.as_array()) {
+        if let Some(types) = parsed
+            .get("suggested_entity_types")
+            .and_then(|v| v.as_array())
+        {
             for t in types {
                 new_ontology.node_types.push(NodeType {
-                    name: t.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    description: t.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    name: t
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    description: t
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                     parent: t.get("parent").and_then(|v| v.as_str()).map(String::from),
                 });
             }
         }
 
-        if let Some(types) = parsed.get("suggested_relation_types").and_then(|v| v.as_array()) {
+        if let Some(types) = parsed
+            .get("suggested_relation_types")
+            .and_then(|v| v.as_array())
+        {
             for t in types {
                 new_ontology.edge_types.push(EdgeType {
-                    name: t.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    description: t.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    from_types: t.get("from_types")
+                    name: t
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    description: t
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    from_types: t
+                        .get("from_types")
                         .and_then(|v| v.as_array())
-                        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
                         .unwrap_or_default(),
-                    to_types: t.get("to_types")
+                    to_types: t
+                        .get("to_types")
                         .and_then(|v| v.as_array())
-                        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
                         .unwrap_or_default(),
                 });
             }
@@ -83,7 +115,10 @@ impl PyKnowledgeGraph {
 
     /// Get a prompt for the agent to extract entities and relations.
     fn prepare_extraction(&self, text: &str) -> String {
-        let existing: Vec<String> = self.inner.nodes.values()
+        let existing: Vec<String> = self
+            .inner
+            .nodes
+            .values()
             .map(|n| format!("{} ({})", n.name, n.node_type))
             .collect();
         prompt::prepare_extraction(text, &self.inner.ontology, &existing).prompt
@@ -91,14 +126,21 @@ impl PyKnowledgeGraph {
 
     /// Ingest the agent's extraction response (JSON string).
     /// Returns a dict with {added, merged, rejected, edges_added, errors}.
-    fn ingest<'py>(&mut self, py: Python<'py>, json_response: &str) -> PyResult<Bound<'py, PyDict>> {
+    fn ingest<'py>(
+        &mut self,
+        py: Python<'py>,
+        json_response: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
         let parsed: serde_json::Value = serde_json::from_str(json_response)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Invalid JSON: {}", e)))?;
 
-        let extraction = parse_extraction_result(&parsed, &Source::Document {
-            name: "unknown".into(),
-            page: None,
-        })?;
+        let extraction = parse_extraction_result(
+            &parsed,
+            &Source::Document {
+                name: "unknown".into(),
+                page: None,
+            },
+        )?;
 
         let report = self.inner.ingest(&extraction);
 
@@ -150,7 +192,11 @@ impl PyKnowledgeGraph {
     }
 
     /// Ingest a memory extraction result.
-    fn ingest_memory<'py>(&mut self, py: Python<'py>, json_response: &str) -> PyResult<Bound<'py, PyDict>> {
+    fn ingest_memory<'py>(
+        &mut self,
+        py: Python<'py>,
+        json_response: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
         let parsed: serde_json::Value = serde_json::from_str(json_response)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Invalid JSON: {}", e)))?;
 
@@ -183,29 +229,34 @@ impl PyKnowledgeGraph {
 
     /// Lookup an entity by name. Returns JSON string or None.
     fn lookup(&self, name: &str) -> Option<String> {
-        self.inner.lookup(name).map(|n| serde_json::to_string(n).unwrap_or_default())
+        self.inner
+            .lookup(name)
+            .map(|n| serde_json::to_string(n).unwrap_or_default())
     }
 
     /// Get neighbors of an entity. Returns JSON array string.
     fn neighbors(&self, name: &str) -> PyResult<String> {
-        let node = self.inner.lookup(name)
-            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(format!("Entity '{}' not found", name)))?;
+        let node = self.inner.lookup(name).ok_or_else(|| {
+            pyo3::exceptions::PyKeyError::new_err(format!("Entity '{}' not found", name))
+        })?;
         let neighbors = self.inner.neighbors(node.id);
         Ok(serde_json::to_string(&neighbors).unwrap_or_else(|_| "[]".into()))
     }
 
     /// Get neighbors filtered by entity type.
     fn neighbors_by_type(&self, name: &str, type_filter: &str) -> PyResult<String> {
-        let node = self.inner.lookup(name)
-            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(format!("Entity '{}' not found", name)))?;
+        let node = self.inner.lookup(name).ok_or_else(|| {
+            pyo3::exceptions::PyKeyError::new_err(format!("Entity '{}' not found", name))
+        })?;
         let neighbors = self.inner.neighbors_by_type(node.id, type_filter);
         Ok(serde_json::to_string(&neighbors).unwrap_or_else(|_| "[]".into()))
     }
 
     /// Follow a specific relation type from an entity.
     fn follow(&self, name: &str, relation_type: &str) -> PyResult<String> {
-        let node = self.inner.lookup(name)
-            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(format!("Entity '{}' not found", name)))?;
+        let node = self.inner.lookup(name).ok_or_else(|| {
+            pyo3::exceptions::PyKeyError::new_err(format!("Entity '{}' not found", name))
+        })?;
         let result = self.inner.follow(node.id, relation_type);
         Ok(serde_json::to_string(&result).unwrap_or_else(|_| "[]".into()))
     }
@@ -218,7 +269,9 @@ impl PyKnowledgeGraph {
 
     /// Explore an entity: get it + all connections + evidence. Returns JSON string.
     fn explore(&self, name: &str) -> Option<String> {
-        self.inner.explore(name).map(|r| serde_json::to_string(&r).unwrap_or_default())
+        self.inner
+            .explore(name)
+            .map(|r| serde_json::to_string(&r).unwrap_or_default())
     }
 
     /// Find path between two entities and return as readable string.
@@ -294,12 +347,11 @@ fn parse_extraction_result(
     if let Some(ent_array) = parsed.get("entities").and_then(|v| v.as_array()) {
         for e in ent_array {
             // Use evidence_text if provided, otherwise use definition as evidence
-            let evidence_text = e.get("evidence_text")
+            let evidence_text = e
+                .get("evidence_text")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let definition = e.get("definition")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let definition = e.get("definition").and_then(|v| v.as_str()).unwrap_or("");
             let best_evidence = if !evidence_text.is_empty() {
                 evidence_text
             } else {
@@ -325,12 +377,29 @@ fn parse_extraction_result(
             };
 
             entities.push(ExtractedEntity {
-                name: e.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                entity_type: e.get("type").and_then(|v| v.as_str()).unwrap_or("concept").to_string(),
-                definition: e.get("definition").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                aliases: e.get("aliases")
+                name: e
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                entity_type: e
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("concept")
+                    .to_string(),
+                definition: e
+                    .get("definition")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                aliases: e
+                    .get("aliases")
                     .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
                     .unwrap_or_default(),
                 confidence: e.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.7) as f32,
                 source: default_source.clone(),
@@ -341,7 +410,8 @@ fn parse_extraction_result(
 
     if let Some(rel_array) = parsed.get("relations").and_then(|v| v.as_array()) {
         for r in rel_array {
-            let evidence_text = r.get("evidence_text")
+            let evidence_text = r
+                .get("evidence_text")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
 
@@ -364,9 +434,21 @@ fn parse_extraction_result(
             };
 
             relations.push(ExtractedRelation {
-                source: r.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                target: r.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                relation_type: r.get("type").and_then(|v| v.as_str()).unwrap_or("related_to").to_string(),
+                source: r
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                target: r
+                    .get("target")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                relation_type: r
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("related_to")
+                    .to_string(),
                 confidence: r.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.7) as f32,
                 source_ref: default_source.clone(),
                 evidence,
@@ -386,7 +468,9 @@ fn parse_extraction_result(
 #[pyfunction]
 fn list_claude_projects() -> Vec<String> {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let projects_dir = std::path::PathBuf::from(&home).join(".claude").join("projects");
+    let projects_dir = std::path::PathBuf::from(&home)
+        .join(".claude")
+        .join("projects");
     let mut projects = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&projects_dir) {
         for entry in entries.flatten() {
@@ -394,7 +478,11 @@ fn list_claude_projects() -> Vec<String> {
                 let name = entry.file_name().to_string_lossy().to_string();
                 // Convert back to path: -Users-foo-bar -> /Users/foo/bar
                 let path = name.replace('-', "/");
-                let path = if path.starts_with('/') { path } else { format!("/{}", path) };
+                let path = if path.starts_with('/') {
+                    path
+                } else {
+                    format!("/{}", path)
+                };
                 projects.push(path);
             }
         }
@@ -424,14 +512,17 @@ fn parse_claude_project(project_path: &str) -> Vec<(String, usize, String)> {
 /// mode: "all" (default), "user" (user messages only), "substantive" (sampled)
 #[pyfunction]
 #[pyo3(signature = (project_path, session_id, max_chars, mode="substantive"))]
-fn get_claude_conversation_text(project_path: &str, session_id: &str, max_chars: usize, mode: &str) -> Option<String> {
+fn get_claude_conversation_text(
+    project_path: &str,
+    session_id: &str,
+    max_chars: usize,
+    mode: &str,
+) -> Option<String> {
     let path = std::path::Path::new(project_path);
     let files = crate::claude_parser::find_conversations(path);
 
     for file in files {
-        let filename = file.file_name()
-            .and_then(|f| f.to_str())
-            .unwrap_or("");
+        let filename = file.file_name().and_then(|f| f.to_str()).unwrap_or("");
         if filename.contains(session_id) {
             if let Some(conv) = crate::claude_parser::parse_conversation(&file) {
                 return Some(match mode {
@@ -447,7 +538,10 @@ fn get_claude_conversation_text(project_path: &str, session_id: &str, max_chars:
 
 /// Get ALL conversation texts for a project, concatenated.
 #[pyfunction]
-fn get_all_claude_conversations(project_path: &str, max_chars_per_conv: usize) -> Vec<(String, String)> {
+fn get_all_claude_conversations(
+    project_path: &str,
+    max_chars_per_conv: usize,
+) -> Vec<(String, String)> {
     let path = std::path::Path::new(project_path);
     let files = crate::claude_parser::find_conversations(path);
     let mut results = Vec::new();

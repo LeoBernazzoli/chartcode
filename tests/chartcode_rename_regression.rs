@@ -54,7 +54,10 @@ fn plugin_assets_use_chartcode_commands() {
             assert!(content.contains(marker), "{path} missing `{marker}`");
         }
         for marker in forbidden {
-            assert!(!content.contains(marker), "{path} still contains `{marker}`");
+            assert!(
+                !content.contains(marker),
+                "{path} still contains `{marker}`"
+            );
         }
     }
 }
@@ -77,7 +80,10 @@ fn generated_rules_reference_chartcode() {
     let file_rule = fs::read_to_string(rules_dir.join("src-model-rs.md")).unwrap();
 
     for generated in [&project_map, &decisions, &file_rule] {
-        assert!(generated.contains("chartcode"), "missing `chartcode` in:\n{generated}");
+        assert!(
+            generated.contains("chartcode"),
+            "missing `chartcode` in:\n{generated}"
+        );
         assert!(
             !generated.contains("autoclaw"),
             "found legacy `autoclaw` in:\n{generated}"

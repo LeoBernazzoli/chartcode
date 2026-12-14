@@ -41,10 +41,8 @@ pub fn pagerank(
             // Find all nodes that link TO this node
             for (from, to) in edges {
                 if to.as_str() == node {
-                    let out_count = outgoing
-                        .get(from.as_str())
-                        .map(|v| v.len())
-                        .unwrap_or(1) as f64;
+                    let out_count =
+                        outgoing.get(from.as_str()).map(|v| v.len()).unwrap_or(1) as f64;
                     incoming_sum += rank.get(from.as_str()).unwrap_or(&initial) / out_count;
                 }
             }
@@ -55,9 +53,7 @@ pub fn pagerank(
     }
 
     // Convert to owned strings
-    rank.into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect()
+    rank.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
 }
 
 #[cfg(test)]
@@ -98,10 +94,7 @@ mod tests {
     #[test]
     fn test_pagerank_chain() {
         // a → b → c : c should rank highest (end of chain)
-        let edges = vec![
-            ("a".into(), "b".into()),
-            ("b".into(), "c".into()),
-        ];
+        let edges = vec![("a".into(), "b".into()), ("b".into(), "c".into())];
         let ranks = pagerank(&edges, 20, 0.85);
         assert!(ranks["c"] > ranks["a"]);
     }
