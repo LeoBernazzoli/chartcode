@@ -115,10 +115,12 @@ fn extract_generic(
     }
 
     // ── REFERENCE EXTRACTION ──
-    // Java names the parts of calls and member accesses differently from
-    // the other grammars, so it has its own extractor.
+    // Java and C# name the parts of calls and member accesses differently
+    // from the other grammars, and C# has no `type_identifier`, so each
+    // has its own extractor.
     match style {
         LangStyle::Java => extract_java_refs(node, source, file, refs),
+        LangStyle::CSharp => extract_csharp_refs(node, source, file, refs),
         _ => extract_ref_universal(node, source, file, refs, style),
     }
 
@@ -461,7 +463,7 @@ fn find_variable_declarator_name(node: &tree_sitter::Node, source: &[u8]) -> Opt
     None
 }
 
-/// Extract references for Rust, Python, TypeScript, JavaScript, Go and C#.
+/// Extract references for Rust, Python, TypeScript, JavaScript and Go.
 fn extract_ref_universal(
     node: &tree_sitter::Node,
     source: &[u8],
@@ -477,9 +479,8 @@ fn extract_ref_universal(
         LangStyle::Python => kind == "call",
         LangStyle::TypeScript | LangStyle::JavaScript => kind == "call_expression",
         LangStyle::Go => kind == "call_expression",
-        LangStyle::CSharp => kind == "invocation_expression",
-        // Handled by extract_java_refs.
-        LangStyle::Java => false,
+        // Handled by extract_java_refs and extract_csharp_refs.
+        LangStyle::Java | LangStyle::CSharp => false,
     };
 
     if is_call {
@@ -543,9 +544,8 @@ fn extract_ref_universal(
         LangStyle::Python => kind == "attribute",
         LangStyle::TypeScript | LangStyle::JavaScript => kind == "member_expression",
         LangStyle::Go => kind == "selector_expression",
-        LangStyle::CSharp => kind == "member_access_expression",
-        // Handled by extract_java_refs.
-        LangStyle::Java => false,
+        // Handled by extract_java_refs and extract_csharp_refs.
+        LangStyle::Java | LangStyle::CSharp => false,
     };
 
     if is_field_access {
@@ -554,9 +554,7 @@ fn extract_ref_universal(
             .parent()
             .map(|p| {
                 let p_kind = p.kind();
-                (p_kind == "call_expression"
-                    || p_kind == "call"
-                    || p_kind == "invocation_expression")
+                (p_kind == "call_expression" || p_kind == "call")
                     && p.child_by_field_name("function")
                         .map(|f| f.id() == node.id())
                         .unwrap_or(false)
@@ -781,6 +779,158 @@ fn extract_java_refs(
     }
 }
 
+/// Extract the references a C# node makes. An `invocation_expression`
+/// holds the called expression in `function`; a `member_access_expression`
+/// (or a `member_binding_expression`, after `?.`) names the member in
+/// `name`; type names are plain `identifier`s in a type position.
+fn extract_csharp_refs(
+    node: &tree_sitter::Node,
+    source: &[u8],
+    file: &str,
+    refs: &mut Vec<CodeReference>,
+) {
+    match node.kind() {
+        // Compute(), Build<T>(), w.Compute(), w?.Compute()
+        "invocation_expression" => {
+            if let Some((name, ref_type)) = node
+                .child_by_field_name("function")
+                .and_then(|function| csharp_callee(&function))
+                && (ref_type == RefType::MethodCall
+                    || !is_builtin(node_text(&name, source), LangStyle::CSharp))
+            {
+                push_reference(refs, file, &name, source, ref_type);
+            }
+        }
+        // w.Size, x.Size = 3, w?.Size; not the method of a call
+        "member_access_expression" | "member_binding_expression" if !is_csharp_callee(node) => {
+            if let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|name| csharp_simple_name(&name))
+            {
+                push_reference(refs, file, &name, source, member_access_ref_type(node));
+            }
+        }
+        // new Widget { Size = 3 }: an object initializer sets Widget.Size
+        "assignment_expression"
+            if node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "initializer_expression") =>
+        {
+            if let Some(member) = node
+                .child_by_field_name("left")
+                .filter(|left| left.kind() == "identifier")
+            {
+                push_reference(refs, file, &member, source, RefType::WritesField);
+            }
+        }
+        // p with { X = 1 } sets X on a copy of p
+        "with_initializer" => {
+            if let Some(member) = node.named_child(0) {
+                push_reference(refs, file, &member, source, RefType::WritesField);
+            }
+        }
+        _ => {}
+    }
+
+    for name in csharp_type_names(node) {
+        if !is_primitive_type(node_text(&name, source), LangStyle::CSharp) {
+            push_reference(refs, file, &name, source, RefType::UsesType);
+        }
+    }
+}
+
+/// The name of the method that an invocation's `function` calls:
+/// `Calls` when unqualified (`Compute()`), `MethodCall` on an object
+/// (`w.Compute()`, `w?.Compute()`).
+fn csharp_callee<'tree>(
+    function: &tree_sitter::Node<'tree>,
+) -> Option<(tree_sitter::Node<'tree>, RefType)> {
+    match function.kind() {
+        "identifier" | "generic_name" => {
+            csharp_simple_name(function).map(|name| (name, RefType::Calls))
+        }
+        "member_access_expression" | "member_binding_expression" => function
+            .child_by_field_name("name")
+            .and_then(|name| csharp_simple_name(&name))
+            .map(|name| (name, RefType::MethodCall)),
+        // w?.Compute: the member binding after `?.` comes last.
+        "conditional_access_expression" => {
+            last_child(function).and_then(|binding| csharp_callee(&binding))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a C# member access is the method of an invocation (`w.Compute`
+/// in `w.Compute()`, `.Compute` in `w?.Compute()`), which is recorded as
+/// the call instead.
+fn is_csharp_callee(node: &tree_sitter::Node) -> bool {
+    let callee = match node.parent() {
+        // w?.Compute() invokes the conditional access around the binding.
+        Some(parent)
+            if node.kind() == "member_binding_expression"
+                && parent.kind() == "conditional_access_expression" =>
+        {
+            parent
+        }
+        _ => *node,
+    };
+    callee.parent().is_some_and(|invocation| {
+        invocation.kind() == "invocation_expression"
+            && invocation
+                .child_by_field_name("function")
+                .is_some_and(|function| function.id() == callee.id())
+    })
+}
+
+/// Identifiers naming the types that a C# node holds in a type position:
+/// its `type` or `returns` field, the right side of `as` and `is`, and the
+/// entries of a base list, type argument list or explicit interface
+/// specifier (`void IShape.Draw()`). A type inside another (`Widget[]`,
+/// `Widget?`) is found when the walk reaches the outer one, which holds it
+/// in its own `type` field.
+fn csharp_type_names<'tree>(node: &tree_sitter::Node<'tree>) -> Vec<tree_sitter::Node<'tree>> {
+    let types: Vec<tree_sitter::Node> = match node.kind() {
+        "base_list" | "type_argument_list" | "explicit_interface_specifier" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor).collect()
+        }
+        "as_expression" | "is_expression" => {
+            node.child_by_field_name("right").into_iter().collect()
+        }
+        _ => ["type", "returns"]
+            .into_iter()
+            .filter_map(|field| node.child_by_field_name(field))
+            .collect(),
+    };
+    types.iter().filter_map(csharp_type_name).collect()
+}
+
+/// The identifier that names a type: `Widget` in `Widget`, `List<Widget>`
+/// (its type argument list is visited on its own), `Demo.Widget` and
+/// `global::Widget`. None for other types, such as `int`, `var` or
+/// `Widget[]`.
+fn csharp_type_name<'tree>(
+    type_node: &tree_sitter::Node<'tree>,
+) -> Option<tree_sitter::Node<'tree>> {
+    match type_node.kind() {
+        "identifier" | "generic_name" => csharp_simple_name(type_node),
+        "qualified_name" | "alias_qualified_name" => type_node
+            .child_by_field_name("name")
+            .and_then(|name| csharp_simple_name(&name)),
+        _ => None,
+    }
+}
+
+/// The identifier of a simple name: `Compute` in `Compute` or `Compute<T>`.
+fn csharp_simple_name<'tree>(node: &tree_sitter::Node<'tree>) -> Option<tree_sitter::Node<'tree>> {
+    match node.kind() {
+        "identifier" => Some(*node),
+        "generic_name" => node.named_child(0),
+        _ => None,
+    }
+}
+
 /// Whether a Java or C# member access writes the member (`x.size = 3`,
 /// `x.size += 1`, `x.size++`) or only reads it.
 fn member_access_ref_type(node: &tree_sitter::Node) -> RefType {
@@ -790,6 +940,13 @@ fn member_access_ref_type(node: &tree_sitter::Node) -> RefType {
             .is_some_and(|left| left.id() == node.id()),
         // Java ++ and --
         "update_expression" => true,
+        // C# ++ and --, not -x.Size or x.Size!
+        "prefix_unary_expression" | "postfix_unary_expression" => {
+            let mut cursor = parent.walk();
+            parent
+                .children(&mut cursor)
+                .any(|child| matches!(child.kind(), "++" | "--"))
+        }
         _ => false,
     });
     if written {
@@ -974,6 +1131,8 @@ fn is_builtin(name: &str, style: LangStyle) -> bool {
             "Collections",
             "Console",
             "Convert",
+            // C#'s nameof(x) parses as a call.
+            "nameof",
         ]
         .contains(&name),
     }
@@ -2166,6 +2325,147 @@ class Counter {
                 ("level", RefType::WritesField),
                 ("last", RefType::WritesField),
                 ("delta", RefType::ReadsField),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_file_csharp_calls() {
+        let code = r#"
+class OwnerService
+{
+    void Sync(Owner owner)
+    {
+        Validate();
+        Build<Owner>();
+        owner.Save();
+        this.Refresh();
+        Owner.Create();
+        owner?.Notify();
+        repository.FindAll().Clear();
+        owner.Cast<Pet>();
+        Log(nameof(Owner));
+    }
+}
+"#;
+        let (_, refs) = parse_file(code, "OwnerService.cs");
+        assert_eq!(
+            refs_of(&refs, &[RefType::Calls, RefType::MethodCall]),
+            [
+                ("Validate", RefType::Calls),
+                ("Build", RefType::Calls),
+                ("Save", RefType::MethodCall),
+                ("Refresh", RefType::MethodCall),
+                ("Create", RefType::MethodCall),
+                ("Notify", RefType::MethodCall),
+                ("Clear", RefType::MethodCall),
+                ("FindAll", RefType::MethodCall),
+                ("Cast", RefType::MethodCall),
+                ("Log", RefType::Calls),
+            ]
+        );
+        // A called member is not also a field read.
+        assert!(
+            refs_of(&refs, &[RefType::ReadsField]).is_empty(),
+            "{refs:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_file_csharp_member_reads_and_writes() {
+        let code = r#"
+class Counter
+{
+    void Update(Widget w, Point p)
+    {
+        var s = w.Size;
+        w.Size = 3;
+        w.Total += s;
+        w.Count++;
+        --w.Level;
+        this.Last = -w.Delta;
+        var name = w?.Name;
+        var tag = w.Tag!;
+        var made = new Widget { Color = 1 };
+        var moved = p with { X = 2 };
+    }
+}
+"#;
+        let (_, refs) = parse_file(code, "Counter.cs");
+        assert_eq!(
+            refs_of(&refs, &[RefType::ReadsField, RefType::WritesField]),
+            [
+                ("Size", RefType::ReadsField),
+                ("Size", RefType::WritesField),
+                ("Total", RefType::WritesField),
+                ("Count", RefType::WritesField),
+                ("Level", RefType::WritesField),
+                ("Last", RefType::WritesField),
+                ("Delta", RefType::ReadsField),
+                ("Name", RefType::ReadsField),
+                ("Tag", RefType::ReadsField),
+                ("Color", RefType::WritesField),
+                ("X", RefType::WritesField),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_file_csharp_type_references() {
+        let code = r#"
+using System.Collections.Generic;
+
+namespace Demo.Shop;
+
+class Cart : Basket, ICheckout
+{
+    private List<Item> items;
+    private Demo.Shop.Coupon coupon;
+    public Price Total { get; set; }
+
+    public Receipt Pay(Wallet wallet, Card[] cards, Address? address, String note, int count)
+    {
+        var order = new Order();
+        Discount discount = null;
+        var shipping = (Shipping)Find(typeof(Carrier));
+        var tax = order as Tax;
+        try { } catch (PaymentException e) { }
+        return Make<Invoice>();
+    }
+
+    void ICheckout.Confirm() { }
+
+    void Load<T>() where T : Stock { }
+}
+"#;
+        let (_, refs) = parse_file(code, "Cart.cs");
+        let types: Vec<&str> = refs_of(&refs, &[RefType::UsesType])
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        // Not the namespaces (Demo, Shop), built-in types or `var`.
+        assert_eq!(
+            types,
+            [
+                "Basket",
+                "ICheckout",
+                "List",
+                "Item",
+                "Coupon",
+                "Price",
+                "Receipt",
+                "Wallet",
+                "Card",
+                "Address",
+                "Order",
+                "Discount",
+                "Shipping",
+                "Carrier",
+                "Tax",
+                "PaymentException",
+                "Invoice",
+                "ICheckout",
+                "Stock",
             ]
         );
     }

@@ -1131,4 +1131,60 @@ public class User {
         );
         assert_eq!(references_to_entity(&kg, "compute"), [from_user("calls")]);
     }
+
+    #[test]
+    fn test_bootstrap_csharp_links_calls_types_and_member_access() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Widget.cs"),
+            r#"
+namespace Demo
+{
+    public class Widget
+    {
+        public int Size;
+
+        public int Compute()
+        {
+            return Size * 2;
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("User.cs"),
+            r#"
+namespace Demo
+{
+    public class User
+    {
+        public int Run(Widget x)
+        {
+            var w = new Widget();
+            x.Size = 3;
+            int s = w.Size;
+            return w.Compute();
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let mut kg = KnowledgeGraph::new();
+        bootstrap_code_at(&mut kg, dir.path());
+
+        let from_user = |relation: &str| ("User.cs".to_string(), relation.to_string());
+        assert_eq!(
+            references_to_entity(&kg, "Widget"),
+            [from_user("uses_type")]
+        );
+        assert_eq!(
+            references_to_entity(&kg, "Widget.Size"),
+            [from_user("reads"), from_user("writes")]
+        );
+        assert_eq!(references_to_entity(&kg, "Compute"), [from_user("calls")]);
+    }
 }
