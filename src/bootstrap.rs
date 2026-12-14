@@ -1025,11 +1025,9 @@ class OwnerController {
     fn test_bootstrap_documents_with_nonexistent() {
         let config = Config {
             sources: crate::config::SourcesConfig {
-                code: vec![],
                 conversations: false,
                 documents: vec!["nonexistent.md".into()],
             },
-            ..Config::default()
         };
 
         let chunks = bootstrap_documents(&config);
@@ -1040,11 +1038,9 @@ class OwnerController {
     fn test_bootstrap_documents_with_real_file() {
         let config = Config {
             sources: crate::config::SourcesConfig {
-                code: vec![],
                 conversations: false,
                 documents: vec!["README.md".into()],
             },
-            ..Config::default()
         };
 
         let chunks = bootstrap_documents(&config);
@@ -1060,11 +1056,9 @@ class OwnerController {
         let mut kg = KnowledgeGraph::new();
         let config = Config {
             sources: crate::config::SourcesConfig {
-                code: vec!["src/tier.rs".into()],
                 conversations: false,
                 documents: vec![],
             },
-            ..Config::default()
         };
 
         let report = bootstrap(&mut kg, &config, Path::new("."));

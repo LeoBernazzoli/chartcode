@@ -27,11 +27,9 @@ fn test_full_pipeline() {
     // 2. Bootstrap code from our own source files
     let config = Config {
         sources: SourcesConfig {
-            code: vec!["src/tier.rs".into()],
             conversations: false,
             documents: vec![],
         },
-        ..Config::default()
     };
     let report = bootstrap::bootstrap(&mut kg, &config, std::path::Path::new("."));
     assert!(report.files_indexed > 0);
@@ -268,15 +266,9 @@ fn test_rules_and_edit_impact_pipeline() {
     let mut kg = chartcode::load_or_create(&kg_path).unwrap();
     let config = Config {
         sources: SourcesConfig {
-            code: vec![
-                "src/tier.rs".into(),
-                "src/model.rs".into(),
-                "src/graph.rs".into(),
-            ],
             conversations: false,
             documents: vec![],
         },
-        ..Config::default()
     };
     bootstrap::bootstrap(&mut kg, &config, std::path::Path::new("."));
 
