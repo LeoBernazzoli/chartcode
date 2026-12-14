@@ -209,7 +209,7 @@ and the accuracy benchmark.
 | `tests/` | Integration, CLI and plugin tests |
 
 Optional PyO3 bindings for the graph API live in `src/python.rs`, behind
-the `python` feature.
+the `python` feature. They build against Python 3.7 to 3.13.
 
 ## License
 
