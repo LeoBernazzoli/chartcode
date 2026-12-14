@@ -22,7 +22,11 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      # --all-features also checks the optional PyO3 bindings.
+      # --all-features also checks the optional PyO3 bindings. PyO3 0.24
+      # builds against Python 3.7 to 3.13, and the runner's python3 is newer.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test
 
