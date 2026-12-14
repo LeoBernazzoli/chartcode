@@ -10,7 +10,6 @@ pub mod hook;
 pub mod impact;
 pub mod model;
 pub mod monitor;
-pub mod pagerank;
 pub mod patterns;
 pub mod prompt;
 #[cfg(feature = "python")]

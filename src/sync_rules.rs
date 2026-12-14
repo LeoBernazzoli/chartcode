@@ -1,66 +1,56 @@
+//! The `.claude/rules/` files that give Claude Code a map of the project:
+//! `project-map.md` and `decisions.md`, loaded in every session, and one
+//! path-specific rule per file with more than three definitions.
+
 use std::path::Path;
 
 use crate::graph::KnowledgeGraph;
-use crate::model::Source;
-use crate::pagerank::pagerank;
+use crate::model::{Node, Source};
 use crate::tier::ImportanceTier;
 
-/// Generate `.claude/rules/` files from the KG.
-/// Called at SessionStart to give Claude structured project knowledge.
+/// Write the rule files for `kg` into `rules_dir`. Run by `chartcode init`
+/// and `chartcode sync-rules`.
 pub fn sync_rules(kg: &KnowledgeGraph, rules_dir: &Path) {
     std::fs::create_dir_all(rules_dir).ok();
+    std::fs::write(rules_dir.join("project-map.md"), generate_project_map(kg)).ok();
+    std::fs::write(rules_dir.join("decisions.md"), generate_decisions_rule(kg)).ok();
 
-    // Generate project-map.md (always loaded)
-    let map = generate_project_map(kg);
-    std::fs::write(rules_dir.join("project-map.md"), map).ok();
-
-    // Generate decisions.md (always loaded)
-    let decisions = generate_decisions_rule(kg);
-    std::fs::write(rules_dir.join("decisions.md"), decisions).ok();
-
-    // Generate per-file rules (path-specific)
-    let files = collect_source_files(kg);
-    for file_path in files {
+    for file_path in collect_source_files(kg) {
         let entity_count = kg
             .all_nodes()
-            .filter(|n| matches!(&n.source, Source::CodeAnalysis { file } if file == &file_path))
-            .filter(|n| n.node_type != "File" && n.node_type != "Import")
+            .filter(|n| is_definition_in(n, &file_path))
             .count();
-
-        // Only generate rules for files with >3 meaningful entities
         if entity_count > 3 {
             let rule = generate_file_rule(kg, &file_path);
-            let safe_name = file_path
-                .replace('/', "-")
-                .replace('\\', "-")
-                .replace('.', "-");
+            let safe_name = file_path.replace(['/', '\\', '.'], "-");
             std::fs::write(rules_dir.join(format!("{}.md", safe_name)), rule).ok();
         }
     }
 }
 
-/// Collect unique source file paths from the KG.
-fn collect_source_files(kg: &KnowledgeGraph) -> Vec<String> {
-    let mut files: Vec<String> = kg
-        .all_nodes()
-        .filter_map(|n| match &n.source {
-            Source::CodeAnalysis { file } => Some(file.clone()),
-            _ => None,
-        })
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect();
-    files.sort();
-    files
+/// Whether `node` is a definition (not the file itself or an import)
+/// extracted from `file_path`.
+fn is_definition_in(node: &Node, file_path: &str) -> bool {
+    matches!(&node.source, Source::CodeAnalysis { file } if file == file_path)
+        && node.node_type != "File"
+        && node.node_type != "Import"
 }
 
-/// Generate project-map.md — overview of all modules ranked by connectivity.
-pub fn generate_project_map(kg: &KnowledgeGraph) -> String {
-    let mut output = String::new();
+/// Unique source file paths in the graph, sorted.
+fn collect_source_files(kg: &KnowledgeGraph) -> Vec<String> {
+    let files: std::collections::BTreeSet<&str> = kg
+        .all_nodes()
+        .filter_map(|n| match &n.source {
+            Source::CodeAnalysis { file } => Some(file.as_str()),
+            _ => None,
+        })
+        .collect();
+    files.into_iter().map(String::from).collect()
+}
 
-    // Count totals
-    let total_nodes = kg.all_nodes().count();
-    let total_edges = kg.stats().edge_count;
+/// Generate project-map.md: totals, then every file ranked by how often
+/// its definitions are referenced.
+pub fn generate_project_map(kg: &KnowledgeGraph) -> String {
     let files = collect_source_files(kg);
     let decision_count = kg
         .all_nodes()
@@ -70,54 +60,27 @@ pub fn generate_project_map(kg: &KnowledgeGraph) -> String {
         })
         .count();
 
-    output.push_str(&format!(
-        "Progetto: {} file, {} entità, {} riferimenti cross-file\n",
+    let mut output = format!(
+        "Project: {} files, {} entities, {} references\n",
         files.len(),
-        total_nodes,
-        total_edges
-    ));
+        kg.all_nodes().count(),
+        kg.stats().edge_count
+    );
     if decision_count > 0 {
         output.push_str(&format!(
-            "Decisioni architetturali attive: {} (chartcode explore <nome>)\n",
+            "Active architectural decisions: {} (chartcode explore <name>)\n",
             decision_count
         ));
     }
-    output.push_str("Usa: chartcode impact <entità> prima di rename/refactor\n\n");
+    output.push_str("Run `chartcode impact <entity>` before renaming or refactoring.\n\n");
 
-    // Compute PageRank for file-level ranking
-    let edges: Vec<(String, String)> = kg
-        .all_nodes()
-        .filter(|n| n.node_type == "File")
-        .flat_map(|file_node| {
-            let file_id = file_node.id;
-            kg.neighbors(file_id)
-                .into_iter()
-                .filter_map(move |neighbor| {
-                    // Get the file that defines the target entity
-                    if let Source::CodeAnalysis { file } = &neighbor.node.source {
-                        Some((file_node.name.clone(), file.clone()))
-                    } else {
-                        None
-                    }
-                })
-        })
-        .collect();
-
-    let ranks = pagerank(&edges, 20, 0.85);
-
-    // Build file stats: entity count + inbound reference count
-    let mut file_stats: Vec<(String, usize, usize, f64)> = Vec::new(); // (file, entities, refs_in, rank)
+    // (file, definitions, references to them)
+    let mut file_stats: Vec<(&str, usize, usize)> = Vec::new();
     for file_path in &files {
         let entities = kg
             .all_nodes()
-            .filter(|n| {
-                matches!(&n.source, Source::CodeAnalysis { file } if file == file_path)
-                    && n.node_type != "File"
-                    && n.node_type != "Import"
-            })
+            .filter(|n| is_definition_in(n, file_path))
             .count();
-
-        // Count edges pointing to entities in this file
         let refs_in: usize = kg
             .all_nodes()
             .filter(|n| {
@@ -126,32 +89,25 @@ pub fn generate_project_map(kg: &KnowledgeGraph) -> String {
             })
             .map(|n| kg.inbound_reference_count(n.id))
             .sum();
-
-        let rank = ranks.get(file_path).copied().unwrap_or(0.0);
         if entities > 0 {
-            file_stats.push((file_path.clone(), entities, refs_in, rank));
+            file_stats.push((file_path, entities, refs_in));
         }
     }
-
-    // Sort by inbound references (most connected first)
+    // Most referenced first; `files` is sorted, so ties stay alphabetical.
     file_stats.sort_by(|a, b| b.2.cmp(&a.2));
 
-    output.push_str("Moduli per connettività:\n");
-    for (file, entities, refs_in, _) in &file_stats {
-        let short = Path::new(file)
-            .file_name()
-            .and_then(|f| f.to_str())
-            .unwrap_or(file);
-        let warning = if *refs_in > 100 {
-            " ← toccare con cautela"
+    output.push_str("Files by inbound references:\n");
+    for (file, entities, refs_in) in &file_stats {
+        let note = if *refs_in > 100 {
+            " ← change with care"
         } else if *refs_in == 0 {
             " ← leaf module"
         } else {
             ""
         };
         output.push_str(&format!(
-            "  {} ({} entità, {} refs IN){}\n",
-            short, entities, refs_in, warning
+            "  {} ({} entities, {} refs IN){}\n",
+            file, entities, refs_in, note
         ));
     }
 
@@ -172,21 +128,21 @@ pub fn generate_decisions_rule(kg: &KnowledgeGraph) -> String {
         .collect();
 
     if decisions.is_empty() {
-        output.push_str("Nessuna decisione architetturale registrata.\n");
-        output.push_str("Usa /chartcode:decide per registrare decisioni.\n");
+        output.push_str("No architectural decisions recorded yet.\n");
+        output.push_str("Record one with /chartcode:decide.\n");
         return output;
     }
 
     for node in &decisions {
         let prefix = if node.tier == ImportanceTier::Critical {
-            "NON VIOLARE"
+            "DO NOT VIOLATE"
         } else {
-            "NOTA"
+            "NOTE"
         };
         output.push_str(&format!("{}: {}\n", prefix, node.definition));
     }
 
-    output.push_str("\nUSARE chartcode impact prima di ogni rename o cambio di signature\n");
+    output.push_str("\nRun `chartcode impact <entity>` before any rename or signature change.\n");
     output
 }
 
@@ -199,17 +155,11 @@ pub fn generate_file_rule(kg: &KnowledgeGraph, file_path: &str) -> String {
     output.push_str(&format!("  - \"{}\"\n", file_path));
     output.push_str("---\n\n");
 
-    // Collect entities in this file (excluding File and Import nodes)
-    let mut entities: Vec<_> = kg
+    // Definitions in this file, most referenced first
+    let mut entities: Vec<&Node> = kg
         .all_nodes()
-        .filter(|n| {
-            matches!(&n.source, Source::CodeAnalysis { file } if file == file_path)
-                && n.node_type != "File"
-                && n.node_type != "Import"
-        })
+        .filter(|n| is_definition_in(n, file_path))
         .collect();
-
-    // Sort by PageRank (inbound reference count as proxy)
     entities.sort_by(|a, b| {
         let a_refs = kg.inbound_reference_count(a.id);
         let b_refs = kg.inbound_reference_count(b.id);
@@ -217,17 +167,15 @@ pub fn generate_file_rule(kg: &KnowledgeGraph, file_path: &str) -> String {
     });
 
     // Group by type
-    let mut structs: Vec<&crate::model::Node> = Vec::new();
-    let mut functions: Vec<&crate::model::Node> = Vec::new();
-    let mut other: Vec<&crate::model::Node> = Vec::new();
-
-    for e in &entities {
-        match e.node_type.as_str() {
-            "Struct" | "Enum" | "Trait" => structs.push(e),
-            "Function" | "Method" => functions.push(e),
-            _ => other.push(e),
-        }
-    }
+    let of_type = |types: &[&str]| -> Vec<&Node> {
+        entities
+            .iter()
+            .copied()
+            .filter(|e| types.contains(&e.node_type.as_str()))
+            .collect()
+    };
+    let structs = of_type(&["Struct", "Enum", "Trait"]);
+    let functions = of_type(&["Function", "Method"]);
 
     // Structs with field reference info
     for s in &structs {
@@ -247,7 +195,7 @@ pub fn generate_file_rule(kg: &KnowledgeGraph, file_path: &str) -> String {
             let writes = count(crate::treesitter::RefType::WritesField);
             if reads > 0 || writes > 0 {
                 output.push_str(&format!(
-                    "  .{}: letto in {} file, scritto in {}\n",
+                    "  .{}: read in {} files, written in {}\n",
                     field_short, reads, writes
                 ));
             }
@@ -271,11 +219,11 @@ pub fn generate_file_rule(kg: &KnowledgeGraph, file_path: &str) -> String {
     // Imperative instructions
     if !structs.is_empty() {
         output.push_str(
-            "\nSE MODIFICHI STRUCT: chartcode impact <nome> per vedere tutti i riferimenti\n",
+            "\nBEFORE CHANGING A TYPE: run `chartcode impact <name>` to see every reference.\n",
         );
     }
     if !functions.is_empty() {
-        output.push_str("SE RINOMINI FUNZIONE: chartcode impact <nome> prima di procedere\n");
+        output.push_str("BEFORE RENAMING A FUNCTION: run `chartcode impact <name>` first.\n");
     }
 
     output
@@ -316,14 +264,17 @@ mod tests {
 
         let rule = generate_decisions_rule(&kg);
         assert!(rule.contains("Critical tier never decays"));
-        assert!(rule.contains("NON VIOLARE"));
+        assert!(
+            rule.contains("DO NOT VIOLATE: Critical tier never decays"),
+            "{rule}"
+        );
     }
 
     #[test]
     fn test_generate_decisions_empty() {
         let kg = KnowledgeGraph::new();
         let rule = generate_decisions_rule(&kg);
-        assert!(rule.contains("Nessuna decisione"));
+        assert!(rule.contains("No architectural decisions"), "{rule}");
     }
 
     #[test]
@@ -381,7 +332,7 @@ pub struct Node {
         sync_rules(&kg, &rules_dir);
 
         let map = std::fs::read_to_string(rules_dir.join("project-map.md")).unwrap();
-        assert!(map.contains("entità"), "Project map: {}", map);
+        assert!(map.contains(" entities, "), "Project map: {}", map);
         assert!(map.contains("refs IN"), "Project map: {}", map);
     }
 }
