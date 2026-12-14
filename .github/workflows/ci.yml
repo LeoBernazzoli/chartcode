@@ -39,6 +39,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
-      # Clones the pinned repositories in benchmarks/repos.toml and prints
-      # precision and recall per case.
-      - run: target/release/chartcode accuracy-bench
+      # Clones the pinned repositories in benchmarks/repos.toml, prints
+      # precision and recall per case, and fails if any case scores below 1.
+      - run: target/release/chartcode accuracy-bench --min-precision 1 --min-recall 1

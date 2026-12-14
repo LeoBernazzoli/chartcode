@@ -6,6 +6,7 @@
 //! from its skills and hooks.
 
 use chartcode::{KnowledgeGraph, load_or_create};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -56,22 +57,7 @@ fn main() {
             println!("  Conversations found: {}", report.conversations_found);
             println!("  Document chunks: {}", report.document_chunks.len());
         }
-        "accuracy-bench" => {
-            let bench_dir = flag(&args, "--bench-dir").unwrap_or("benchmarks");
-            let cache_dir = flag(&args, "--cache-dir")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(".chartcode/benchmarks/repos"));
-            let result = chartcode::accuracy::run_benchmark_suite(
-                Path::new(bench_dir),
-                &cache_dir,
-                flag(&args, "--case"),
-            )
-            .unwrap_or_else(|e| {
-                eprintln!("Accuracy benchmark failed: {}", e);
-                exit(1);
-            });
-            println!("{}", chartcode::accuracy::format_benchmark_report(&result));
-        }
+        "accuracy-bench" => cmd_accuracy_bench(&args[2..]),
         "impact" => {
             let entity_name = required(&args, 2, "chartcode impact <entity_name> [--depth N]");
             let depth = flag_or(&args, "--depth", 1);
@@ -445,6 +431,65 @@ fn cmd_export(path: &Path) {
     }
 }
 
+/// Prints precision and recall for each benchmark case. With
+/// `--min-precision` or `--min-recall`, exits 1 when a case scores lower.
+fn cmd_accuracy_bench(args: &[String]) {
+    const USAGE: &str = "chartcode accuracy-bench [--bench-dir DIR] [--cache-dir DIR] \
+                         [--case NAME] [--min-precision P] [--min-recall R]";
+    // Unlike the other commands, this one rejects unknown or incomplete
+    // options: a misspelled minimum must not switch the CI check off.
+    let options = parse_options(
+        args,
+        &[
+            "--bench-dir",
+            "--cache-dir",
+            "--case",
+            "--min-precision",
+            "--min-recall",
+        ],
+    )
+    .unwrap_or_else(|| {
+        eprintln!("Usage: {}", USAGE);
+        exit(1);
+    });
+    let min_score = |name: &str| match options.get(name) {
+        None => 0.0,
+        Some(value) => parse_score(value).unwrap_or_else(|| {
+            eprintln!("{} must be a number from 0 to 1, not '{}'", name, value);
+            exit(1);
+        }),
+    };
+    let minimum = chartcode::accuracy::MinimumScores {
+        precision: min_score("--min-precision"),
+        recall: min_score("--min-recall"),
+    };
+
+    let bench_dir = options.get("--bench-dir").copied().unwrap_or("benchmarks");
+    let cache_dir = options
+        .get("--cache-dir")
+        .copied()
+        .unwrap_or(".chartcode/benchmarks/repos");
+    let result = chartcode::accuracy::run_benchmark_suite(
+        Path::new(bench_dir),
+        Path::new(cache_dir),
+        options.get("--case").copied(),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("Accuracy benchmark failed: {}", e);
+        exit(1);
+    });
+    println!("{}", chartcode::accuracy::format_benchmark_report(&result));
+
+    let failures = chartcode::accuracy::check_minimum_scores(&result.cases, minimum);
+    if !failures.is_empty() {
+        eprintln!("Accuracy benchmark failed:");
+        for failure in failures {
+            eprintln!("  {}", failure);
+        }
+        exit(1);
+    }
+}
+
 // ── Helpers ─────────────────────────────────────────────────────
 
 /// Graph file: `$CHARTCODE_KG`, then the legacy `$AUTOCLAW_KG`, then
@@ -486,6 +531,28 @@ fn flag_or<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
     flag(args, name)
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)
+}
+
+/// `--name value` pairs, or `None` if an option is not in `known` or has
+/// no value.
+fn parse_options<'a>(args: &'a [String], known: &[&str]) -> Option<HashMap<&'a str, &'a str>> {
+    let mut options = HashMap::new();
+    let mut args = args.iter();
+    while let Some(name) = args.next() {
+        if !known.contains(&name.as_str()) {
+            return None;
+        }
+        options.insert(name.as_str(), args.next()?.as_str());
+    }
+    Some(options)
+}
+
+/// A precision or recall: a number from 0 to 1.
+fn parse_score(value: &str) -> Option<f64> {
+    value
+        .parse()
+        .ok()
+        .filter(|score| (0.0..=1.0).contains(score))
 }
 
 /// Positional argument `index` if given, otherwise all of stdin (hook payloads).
@@ -541,6 +608,33 @@ mod tests {
     fn invalid_or_dangling_flags_fall_back_to_the_default() {
         assert_eq!(flag_or(&args(&["x", "--depth", "deep"]), "--depth", 1), 1);
         assert_eq!(flag(&args(&["x", "--depth"]), "--depth"), None);
+    }
+
+    #[test]
+    fn strict_options_reject_unknown_and_dangling_names() {
+        let known = ["--case", "--min-recall"];
+        let valid = args(&["--case", "a", "--min-recall", "1"]);
+        assert_eq!(
+            parse_options(&valid, &known),
+            Some(HashMap::from([("--case", "a"), ("--min-recall", "1")]))
+        );
+        assert_eq!(parse_options(&args(&[]), &known), Some(HashMap::new()));
+        assert_eq!(parse_options(&args(&["--min-recal", "1"]), &known), None);
+        assert_eq!(
+            parse_options(&args(&["--case", "a", "--min-recall"]), &known),
+            None
+        );
+    }
+
+    #[test]
+    fn scores_are_numbers_from_zero_to_one() {
+        assert_eq!(parse_score("0"), Some(0.0));
+        assert_eq!(parse_score("0.95"), Some(0.95));
+        assert_eq!(parse_score("1"), Some(1.0));
+        assert_eq!(parse_score("1.5"), None);
+        assert_eq!(parse_score("-0.1"), None);
+        assert_eq!(parse_score("NaN"), None);
+        assert_eq!(parse_score("high"), None);
     }
 
     #[test]
