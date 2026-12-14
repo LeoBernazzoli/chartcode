@@ -367,8 +367,8 @@ fn resolve_reference(
         })
 }
 
-/// Definitions that `from module import *` makes visible in a file: the
-/// public (not `_`-prefixed) definitions of the imported file.
+/// Definitions that a Python `from module import *` makes visible in a
+/// file: the public (not `_`-prefixed) definitions of the imported file.
 fn wildcard_import_targets(
     import_text: &str,
     file: &str,
@@ -377,7 +377,9 @@ fn wildcard_import_targets(
     defs: &Definitions,
 ) -> Vec<u64> {
     let first_line = import_text.lines().next().unwrap_or("");
-    if !first_line.contains("import *") {
+    // Not JS/TS `import * as ns from '...'`: a namespace import, whose uses
+    // are resolved as ordinary references.
+    if !(first_line.starts_with("from ") && first_line.contains("import *")) {
         return Vec::new();
     }
     let module_name = extract_module_from_import(import_text);
@@ -510,10 +512,10 @@ fn package_entry_points(
     for parsed_file in parsed_files {
         let mut dir = Path::new(&parsed_file.path).parent();
         while let Some(d) = dir {
-            if !checked_dirs.insert(normalize_code_path(&d.to_string_lossy())) {
+            let package_dir = normalize_code_path(&d.to_string_lossy());
+            if !checked_dirs.insert(package_dir.clone()) {
                 break;
             }
-            let package_dir = normalize_code_path(&base_dir.join(d).to_string_lossy());
             let manifest = std::fs::read_to_string(base_dir.join(d).join("package.json"))
                 .ok()
                 .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok());
@@ -619,31 +621,28 @@ fn resolve_package_entry(
         .find(|candidate| all_files.contains(candidate))
 }
 
-/// Extract module name from an import statement.
+/// The module an import statement loads, as written:
+///
+/// - Python: `from models import User` and `import models` -> `models`
+/// - JS/TS: `import { User } from './models'` -> `./models`, also when the
+///   statement spans several lines
+/// - Rust: `use crate::model::Node` -> `model`
 fn extract_module_from_import(import_text: &str) -> String {
-    // Use only first line for multiline imports
     let text = import_text.lines().next().unwrap_or("").trim();
 
-    // Python: "from models import User" → "models"
     if let Some(module) = text.strip_prefix("from ")
         && let Some(idx) = module.find(" import")
     {
         return module[..idx].trim().to_string();
     }
 
-    // Python: "import os" → "os"
-    if let Some(modules) = text.strip_prefix("import ") {
-        return modules.split(',').next().unwrap_or("").trim().to_string();
+    // Before `import x`: JS/TS imports start with `import` too.
+    if let Some(source) = js_module_source(import_text) {
+        return source;
     }
 
-    // TS/JS: "import { X } from './models'" or "import X from 'module'"
-    if text.contains("from ")
-        && let Some(from_part) = text.split("from ").last()
-    {
-        return from_part
-            .trim()
-            .trim_matches(|c| c == '\'' || c == '"' || c == ';')
-            .to_string();
+    if let Some(modules) = text.strip_prefix("import ") {
+        return modules.split(',').next().unwrap_or("").trim().to_string();
     }
 
     // Rust: "use crate::model::Node" → "model"
@@ -666,6 +665,19 @@ fn extract_module_from_import(import_text: &str) -> String {
     }
 
     text.to_string()
+}
+
+/// The quoted module after the last `from` of a JavaScript or TypeScript
+/// import or re-export, if there is one.
+fn js_module_source(import_text: &str) -> Option<String> {
+    let tokens: Vec<&str> = import_text.split_whitespace().collect();
+    let from = tokens.iter().rposition(|&token| token == "from")?;
+    let source = tokens.get(from + 1)?.trim_end_matches(';');
+    let quote = source.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    source
+        .strip_prefix(quote)?
+        .strip_suffix(quote)
+        .map(String::from)
 }
 
 /// Resolve a module name to a file path.
@@ -834,6 +846,26 @@ mod tests {
     }
 
     #[test]
+    fn test_extract_module_from_import() {
+        let cases = [
+            ("from models import User", "models"),
+            ("from app.models import (\n    User,\n)", "app.models"),
+            ("import os, sys", "os"),
+            ("import { User } from './models';", "./models"),
+            (
+                "import {\n  initTRPC,\n  TRPCError,\n} from \"@trpc/server\";",
+                "@trpc/server",
+            ),
+            ("import Default from 'module'", "module"),
+            ("export { User } from './models'", "./models"),
+            ("use crate::model::Node;", "model"),
+        ];
+        for (import, module) in cases {
+            assert_eq!(extract_module_from_import(import), module, "{import}");
+        }
+    }
+
+    #[test]
     fn test_entity_lookup_keys_include_short_name_once() {
         assert_eq!(entity_lookup_keys("Node"), vec!["Node".to_string()]);
         assert_eq!(
@@ -921,6 +953,55 @@ class OwnerController {
             "Expected OwnerController.java to reference OwnerRepository, got {:?}",
             references
         );
+    }
+
+    #[test]
+    fn test_bootstrap_resolves_monorepo_package_imports() {
+        let dir = tempdir().unwrap();
+        let write = |path: &str, content: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write(
+            "packages/lib/package.json",
+            r#"{"name": "@acme/lib", "main": "dist/index.js"}"#,
+        );
+        write("packages/lib/src/index.ts", "export function shared() {}\n");
+        // A second `shared`, so that only the import can pick the right one.
+        write(
+            "packages/other/src/shared.ts",
+            "export function shared() {}\n",
+        );
+        write(
+            "packages/app/src/main.ts",
+            "import { shared } from '@acme/lib';\nshared();\n",
+        );
+
+        let mut kg = KnowledgeGraph::new();
+        bootstrap_code_at(&mut kg, dir.path());
+
+        let referencing_files = |file: &str| -> Vec<String> {
+            let node = kg
+                .all_nodes()
+                .find(|n| {
+                    n.name == "shared"
+                        && matches!(&n.source, Source::CodeAnalysis { file: f } if f == file)
+                })
+                .unwrap();
+            let mut files: Vec<String> = kg
+                .references_to(node.id)
+                .into_iter()
+                .map(|r| r.source_file)
+                .collect();
+            files.dedup();
+            files
+        };
+        assert_eq!(
+            referencing_files("packages/lib/src/index.ts"),
+            ["packages/app/src/main.ts"]
+        );
+        assert!(referencing_files("packages/other/src/shared.ts").is_empty());
     }
 
     #[test]
