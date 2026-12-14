@@ -135,6 +135,49 @@ fn init_builds_graph_rules_and_index_then_answers_impact_queries() {
 }
 
 #[test]
+fn init_again_rebuilds_the_code_graph_and_keeps_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    write_sample_project(dir.path());
+    chartcode(dir.path(), &["init"], None);
+    let first = stdout(&chartcode(dir.path(), &["stats"], None));
+
+    // Record a decision about User, then index the project again.
+    let decision = r#"{
+        "new_facts": [{
+            "name": "Hash passwords with bcrypt",
+            "type": "Decision",
+            "tier": "critical",
+            "definition": "User passwords are stored as bcrypt hashes"
+        }],
+        "relations": [{"from": "Hash passwords with bcrypt", "to": "User", "type": "affects"}]
+    }"#;
+    chartcode(dir.path(), &["reconcile"], Some(decision));
+    chartcode(dir.path(), &["init"], None);
+    let second = stdout(&chartcode(dir.path(), &["stats"], None));
+
+    // The same code graph as before, plus the decision and its edge.
+    let count = |stats: &str, label: &str| -> usize {
+        stats
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(label))
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no `{label}` in:\n{stats}"))
+    };
+    for label in ["Nodes:", "Edges:"] {
+        assert_eq!(
+            count(&second, label),
+            count(&first, label) + 1,
+            "{label}\nafter the first init:\n{first}\nafter the second:\n{second}"
+        );
+    }
+    let impact = stdout(&chartcode(dir.path(), &["impact", "User"], None));
+    assert!(
+        impact.contains("**Hash passwords with bcrypt** (affects)"),
+        "{impact}"
+    );
+}
+
+#[test]
 fn impact_hook_is_silent_for_edits_without_external_references() {
     let dir = tempfile::tempdir().unwrap();
     write_sample_project(dir.path());

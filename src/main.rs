@@ -266,15 +266,14 @@ Environment:
 fn cmd_init(kg_path: &Path) {
     eprintln!("Chartcode: initializing project...");
 
-    let config = chartcode::config::load_config(Path::new("chartcode.toml"));
     let project_path = current_dir();
     let mut kg = load_kg(kg_path);
-    let report = chartcode::bootstrap::bootstrap(&mut kg, &config, &project_path);
+    let (files, entities) = chartcode::bootstrap::bootstrap_code_at(&mut kg, &project_path);
     save_kg(&kg, kg_path);
     eprintln!(
         "  Indexed: {} files, {} entities, {} edges",
-        report.files_indexed,
-        report.code_entities,
+        files,
+        entities,
         kg.stats().edge_count
     );
 

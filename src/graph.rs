@@ -128,27 +128,45 @@ impl KnowledgeGraph {
         node.id = self.next_node_id;
         self.next_node_id += 1;
         let id = node.id;
+        self.index_node(&node);
+        self.nodes.insert(id, node);
+        Ok(id)
+    }
 
-        // Index by name
-        let norm = node.normalized_name();
-        self.index_by_name.entry(norm).or_default().push(id);
-
-        // Index aliases
+    /// Add a node to the name (and alias) and type indexes.
+    fn index_node(&mut self, node: &Node) {
+        self.index_by_name
+            .entry(node.normalized_name())
+            .or_default()
+            .push(node.id);
         for alias in &node.aliases {
             let norm_alias = alias.trim().to_lowercase();
             if !norm_alias.is_empty() {
-                self.index_by_name.entry(norm_alias).or_default().push(id);
+                self.index_by_name
+                    .entry(norm_alias)
+                    .or_default()
+                    .push(node.id);
             }
         }
-
-        // Index by type
         self.index_by_type
             .entry(node.node_type.clone())
             .or_default()
-            .push(id);
+            .push(node.id);
+    }
 
-        self.nodes.insert(id, node);
-        Ok(id)
+    /// Rebuild every index from `nodes` and `edges`. Nodes are indexed in
+    /// id order, so [`KnowledgeGraph::lookup`] keeps preferring older nodes.
+    fn rebuild_indexes(&mut self) {
+        self.index_by_name.clear();
+        self.index_by_type.clear();
+        let nodes = std::mem::take(&mut self.nodes);
+        let mut ids: Vec<NodeId> = nodes.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            self.index_node(&nodes[&id]);
+        }
+        self.nodes = nodes;
+        self.rebuild_adjacency();
     }
 
     /// Lookup a node by name (exact or alias match, case-insensitive).
@@ -246,6 +264,70 @@ impl KnowledgeGraph {
             self.adjacency.entry(edge.from).or_default().push(idx);
             self.adjacency.entry(edge.to).or_default().push(idx);
         }
+    }
+
+    /// Replace everything extracted from source code with what `index` adds.
+    ///
+    /// Code nodes and code-analysis edges are removed before `index` runs;
+    /// recorded facts (decisions, errors, ...) stay. Their edges to code
+    /// entities are re-attached to the new entity with the same name, type
+    /// and file, and dropped if there is none. Indexing a project twice
+    /// therefore gives the same graph instead of a duplicate of it.
+    pub fn replace_code_analysis<T>(&mut self, index: impl FnOnce(&mut Self) -> T) -> T {
+        type CodeKey = (String, String, String);
+        fn code_key(node: &Node) -> Option<CodeKey> {
+            match &node.source {
+                Source::CodeAnalysis { file } => {
+                    Some((node.name.clone(), node.node_type.clone(), file.clone()))
+                }
+                _ => None,
+            }
+        }
+        let is_code = |source: &Source| matches!(source, Source::CodeAnalysis { .. });
+
+        // Edges between facts and code entities, with the code endpoints
+        // identified by key rather than by id.
+        let mut links: Vec<(Edge, Option<CodeKey>, Option<CodeKey>)> = Vec::new();
+        for edge in self.edges.iter().filter(|e| !is_code(&e.source)) {
+            let from_key = self.nodes.get(&edge.from).and_then(code_key);
+            let to_key = self.nodes.get(&edge.to).and_then(code_key);
+            if from_key.is_some() || to_key.is_some() {
+                links.push((edge.clone(), from_key, to_key));
+            }
+        }
+
+        self.nodes.retain(|_, node| !is_code(&node.source));
+        let nodes = &self.nodes;
+        self.edges.retain(|e| {
+            !is_code(&e.source) && nodes.contains_key(&e.from) && nodes.contains_key(&e.to)
+        });
+        self.rebuild_indexes();
+
+        let result = index(self);
+
+        // Several entities can share a key (overloads): link the oldest.
+        let mut new_ids: HashMap<CodeKey, NodeId> = HashMap::new();
+        for node in self.nodes.values() {
+            if let Some(key) = code_key(node) {
+                new_ids
+                    .entry(key)
+                    .and_modify(|id| *id = (*id).min(node.id))
+                    .or_insert(node.id);
+            }
+        }
+        for (mut edge, from_key, to_key) in links {
+            let resolve = |id: NodeId, key: Option<CodeKey>| match key {
+                Some(key) => new_ids.get(&key).copied(),
+                None => Some(id),
+            };
+            if let (Some(from), Some(to)) = (resolve(edge.from, from_key), resolve(edge.to, to_key))
+            {
+                edge.from = from;
+                edge.to = to;
+                let _ = self.add_edge(edge);
+            }
+        }
+        result
     }
 
     /// Replace the definitions of one file with a fresh tree-sitter parse.
@@ -1523,6 +1605,85 @@ fn relevance(node: &Node) {
         assert!(kg.references_to(config_a).is_empty());
         assert_eq!(kg.inbound_reference_count(config_b), 1);
         assert_eq!(kg.references_to(config_b)[0].source_file, "src/user.rs");
+    }
+
+    #[test]
+    fn test_replace_code_analysis_keeps_facts_and_their_links() {
+        let code = |path: &str| Source::CodeAnalysis { file: path.into() };
+        let mut kg = KnowledgeGraph::new();
+        let config = kg
+            .add_node(Node::new(
+                0,
+                "Config".into(),
+                "Struct".into(),
+                "old".into(),
+                1.0,
+                code("src/a.rs"),
+            ))
+            .unwrap();
+        let removed = kg
+            .add_node(Node::new(
+                0,
+                "old_fn".into(),
+                "Function".into(),
+                String::new(),
+                1.0,
+                code("src/b.rs"),
+            ))
+            .unwrap();
+        let decision = kg
+            .add_node(Node::new(
+                0,
+                "Use TOML".into(),
+                "Decision".into(),
+                String::new(),
+                1.0,
+                Source::Conversation,
+            ))
+            .unwrap();
+        for target in [config, removed] {
+            kg.add_edge(Edge::new(
+                0,
+                decision,
+                target,
+                "affects".into(),
+                1.0,
+                Source::Conversation,
+            ))
+            .unwrap();
+        }
+
+        // Index the "same" project twice: the second run must not add to the first.
+        for _ in 0..2 {
+            kg.replace_code_analysis(|kg| {
+                for (name, node_type) in [("Config", "Struct"), ("new_fn", "Function")] {
+                    let node = Node::new(
+                        0,
+                        name.into(),
+                        node_type.into(),
+                        "new".into(),
+                        1.0,
+                        code("src/a.rs"),
+                    );
+                    kg.add_node(node).unwrap();
+                }
+            });
+        }
+
+        let mut names: Vec<&str> = kg.all_nodes().map(|n| n.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Config", "Use TOML", "new_fn"]);
+        assert_eq!(kg.lookup("config").unwrap().definition, "new");
+        assert_eq!(kg.nodes_by_type("Function").len(), 1);
+
+        // The decision still points at Config; its link to old_fn is gone.
+        let linked: Vec<String> = kg
+            .neighbors(decision)
+            .into_iter()
+            .map(|n| format!("{} {}", n.relation_type, n.node.name))
+            .collect();
+        assert_eq!(linked, ["affects Config"]);
+        assert_eq!(kg.edges.len(), 1);
     }
 
     #[test]

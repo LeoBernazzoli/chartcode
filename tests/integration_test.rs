@@ -240,9 +240,7 @@ fn test_parse_own_codebase() {
 #[test]
 fn test_bootstrap_full_project() {
     let mut kg = KnowledgeGraph::new();
-    let config = Config::default(); // uses src/**/*.rs
-
-    let (files, entities) = bootstrap::bootstrap_code(&mut kg, &config);
+    let (files, entities) = bootstrap::bootstrap_code(&mut kg);
     assert!(files >= 10, "Should index 10+ .rs files, got {}", files);
     assert!(
         entities >= 100,
@@ -392,17 +390,9 @@ pub struct Node {
 #[test]
 fn test_bootstrap_creates_reference_edges() {
     let mut kg = KnowledgeGraph::new();
-    let config = Config {
-        sources: SourcesConfig {
-            code: vec!["src/tier.rs".into()],
-            conversations: false,
-            documents: vec![],
-        },
-        ..Config::default()
-    };
-    bootstrap::bootstrap_code(&mut kg, &config);
+    bootstrap::bootstrap_code(&mut kg);
 
-    // tier.rs has functions that reference ImportanceTier — should create edges
+    // e.g. tier.rs has functions that reference ImportanceTier
     assert!(
         kg.stats().edge_count > 0,
         "Bootstrap should create reference edges"

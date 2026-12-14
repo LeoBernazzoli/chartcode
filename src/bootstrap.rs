@@ -168,33 +168,102 @@ fn build_unique_global_lookup(
     unique
 }
 
-/// CHANNEL 1: Index all code files using tree-sitter. Deterministic, 0 tokens.
-/// V2: extracts both definitions AND references for complete code graph.
-pub fn bootstrap_code(kg: &mut KnowledgeGraph, config: &Config) -> (usize, usize) {
+/// Index the code under the current directory. See [`bootstrap_code_at`].
+pub fn bootstrap_code(kg: &mut KnowledgeGraph) -> (usize, usize) {
     let base_dir = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
-    bootstrap_code_at(kg, config, &base_dir)
+    bootstrap_code_at(kg, &base_dir)
 }
 
-pub fn bootstrap_code_at(
-    kg: &mut KnowledgeGraph,
-    config: &Config,
-    base_dir: &Path,
-) -> (usize, usize) {
+/// Index every supported source file under `base_dir` with tree-sitter:
+/// definitions become nodes and resolved references become edges from the
+/// referencing file. Earlier code analysis is replaced, recorded facts are
+/// kept. Returns the number of files and of parsed entities.
+pub fn bootstrap_code_at(kg: &mut KnowledgeGraph, base_dir: &Path) -> (usize, usize) {
+    kg.replace_code_analysis(|kg| index_code(kg, base_dir))
+}
+
+fn index_code(kg: &mut KnowledgeGraph, base_dir: &Path) -> (usize, usize) {
     let parsed_files = collect_parsed_code_files(base_dir);
-    let files = parsed_files.len();
-    let mut entities = 0;
-    let _ = config;
+    let all_files: HashSet<String> = parsed_files.iter().map(|file| file.path.clone()).collect();
 
-    let all_files_set: HashSet<String> =
-        parsed_files.iter().map(|file| file.path.clone()).collect();
+    // Pass 1: every definition, so that references can point anywhere.
+    let defs = add_definitions(kg, &parsed_files);
 
-    let mut indexed_entities: Vec<IndexedEntity> = Vec::new();
-    let mut entities_by_file: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut entities_by_lookup: HashMap<String, Vec<usize>> = HashMap::new();
+    // Pass 2: resolve references, from the closest scope outwards.
+    let package_map = package_entry_points(base_dir, &parsed_files, &all_files);
+    let import_map = build_import_map(&parsed_files, &package_map, &all_files);
+    let transitive_import_map = transitive_imports(&import_map);
+    let unique_global_lookup = build_unique_global_lookup(&defs.by_lookup, &defs.entities);
 
-    // Pass 1: definitions only (so all entities exist before we resolve references)
     for parsed_file in &parsed_files {
-        entities += parsed_file.entities.len();
+        let file = parsed_file.path.as_str();
+        let file_node_id = add_file_node(kg, file);
+        if file_node_id == 0 {
+            continue;
+        }
+
+        for imp in &parsed_file.imports {
+            for target_id in wildcard_import_targets(imp, file, &package_map, &all_files, &defs) {
+                add_reference_edge(kg, file_node_id, target_id, "uses_type", file);
+            }
+        }
+
+        let imports = import_map.get(file);
+        let transitive = transitive_import_map.get(file);
+        for reference in &parsed_file.references {
+            let target = resolve_reference(
+                &reference.target_name,
+                file,
+                imports,
+                transitive,
+                &defs,
+                &unique_global_lookup,
+            );
+            if let Some(target_idx) = target {
+                let relation = reference.ref_type.relation_type();
+                add_reference_edge(
+                    kg,
+                    file_node_id,
+                    defs.entities[target_idx].id,
+                    relation,
+                    file,
+                );
+            }
+        }
+    }
+
+    let entities = parsed_files.iter().map(|file| file.entities.len()).sum();
+    (parsed_files.len(), entities)
+}
+
+/// Definitions added to the graph, indexed for reference resolution.
+struct Definitions {
+    entities: Vec<IndexedEntity>,
+    /// File path -> indexes into `entities`.
+    by_file: HashMap<String, Vec<usize>>,
+    /// Full and short name -> indexes into `entities`.
+    by_lookup: HashMap<String, Vec<usize>>,
+}
+
+impl Definitions {
+    /// First of `candidates` defined in a file that `in_scope` accepts.
+    fn find(&self, candidates: &[usize], in_scope: impl Fn(&str) -> bool) -> Option<usize> {
+        candidates.iter().copied().find(|&idx| {
+            let entity = &self.entities[idx];
+            entity.node_type != "File" && entity.node_type != "Import" && in_scope(&entity.file)
+        })
+    }
+}
+
+/// Add every parsed entity as a node. Imports become nodes too, but are not
+/// candidates for reference resolution.
+fn add_definitions(kg: &mut KnowledgeGraph, parsed_files: &[ParsedCodeFile]) -> Definitions {
+    let mut defs = Definitions {
+        entities: Vec::new(),
+        by_file: HashMap::new(),
+        by_lookup: HashMap::new(),
+    };
+    for parsed_file in parsed_files {
         for entity in &parsed_file.entities {
             let mut node = Node::new(
                 0,
@@ -207,448 +276,374 @@ pub fn bootstrap_code_at(
                 },
             );
             node.tier = ImportanceTier::Minor;
-            let node_id = match kg.add_node(node) {
-                Ok(id) => id,
-                Err(_) => continue,
+            let Ok(node_id) = kg.add_node(node) else {
+                continue;
             };
+            if entity.entity_type == "Import" {
+                continue;
+            }
 
-            if entity.entity_type != "Import" {
-                let candidate_idx = indexed_entities.len();
-                indexed_entities.push(IndexedEntity {
-                    id: node_id,
-                    name: entity.name.clone(),
-                    node_type: entity.entity_type.clone(),
-                    file: parsed_file.path.clone(),
-                });
-                entities_by_file
-                    .entry(parsed_file.path.clone())
-                    .or_default()
-                    .push(candidate_idx);
-                for key in entity_lookup_keys(&entity.name) {
-                    insert_lookup_index(&mut entities_by_lookup, key, candidate_idx);
-                }
+            let candidate_idx = defs.entities.len();
+            defs.entities.push(IndexedEntity {
+                id: node_id,
+                name: entity.name.clone(),
+                node_type: entity.entity_type.clone(),
+                file: parsed_file.path.clone(),
+            });
+            defs.by_file
+                .entry(parsed_file.path.clone())
+                .or_default()
+                .push(candidate_idx);
+            for key in entity_lookup_keys(&entity.name) {
+                insert_lookup_index(&mut defs.by_lookup, key, candidate_idx);
             }
         }
     }
+    defs
+}
 
-    // Pass 2: Build import map + tiered reference resolution
-    //
-    // Inspired by GitNexus: resolve references using import tracking
-    // Tier 1: same file (confidence 0.95)
-    // Tier 2: import-scoped — target defined in a file we import (confidence 0.9)
-    // Tier 3: global — search all files (confidence 0.5, only for unique matches)
+/// Add the node that stands for a source file. Returns its id, or 0.
+fn add_file_node(kg: &mut KnowledgeGraph, path: &str) -> u64 {
+    let mut node = Node::new(
+        0,
+        path.to_string(),
+        "File".to_string(),
+        format!("Source file {}", path),
+        1.0,
+        Source::CodeAnalysis {
+            file: path.to_string(),
+        },
+    );
+    node.tier = ImportanceTier::Minor;
+    kg.add_node(node).unwrap_or(0)
+}
 
-    // 2a. Build import map: file → set of files it imports from
-    let mut import_map: HashMap<String, HashSet<String>> = HashMap::new();
-
-    // Build monorepo package map: @scope/name → directory entry point
-    // Scan for package.json files near code files
-    let mut package_map: HashMap<String, String> = HashMap::new();
-
-    // Collect unique directories from code files, then check for package.json in each
-    let mut checked_dirs: HashSet<String> = HashSet::new();
-    for parsed_file in &parsed_files {
-        let mut dir = std::path::Path::new(&parsed_file.path).parent();
-        while let Some(d) = dir {
-            let ds = normalize_code_path(&d.to_string_lossy());
-            if checked_dirs.contains(&ds) {
-                break;
-            }
-            checked_dirs.insert(ds.clone());
-            let pkg_path = base_dir.join(d).join("package.json");
-            if pkg_path.exists() {
-                if let Ok(content) = std::fs::read_to_string(&pkg_path) {
-                    if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content) {
-                        if let Some(name) = pkg.get("name").and_then(|n| n.as_str()) {
-                            let pkg_dir = normalize_code_path(
-                                &pkg_path
-                                    .parent()
-                                    .map(|p| p.to_string_lossy().to_string())
-                                    .unwrap_or_default(),
-                            );
-
-                            // Find entry point: exports["."] or main or src/index.ts
-                            let entry = pkg
-                                .get("exports")
-                                .and_then(|e| {
-                                    e.get(".")
-                                        .and_then(|dot| {
-                                            dot.as_str().map(|s| s.to_string()).or_else(|| {
-                                                dot.get("import")
-                                                    .or_else(|| dot.get("default"))
-                                                    .or_else(|| dot.get("require"))
-                                                    .and_then(|v| v.as_str().map(|s| s.to_string()))
-                                            })
-                                        })
-                                        .or_else(|| e.as_str().map(|s| s.to_string()))
-                                })
-                                .or_else(|| {
-                                    pkg.get("main")
-                                        .and_then(|m| m.as_str().map(|s| s.to_string()))
-                                })
-                                .unwrap_or_else(|| "src/index.ts".to_string());
-
-                            let entry_clean = entry.trim_start_matches("./");
-                            let entry_path = normalize_code_path(&if pkg_dir.is_empty() {
-                                entry_clean.to_string()
-                            } else {
-                                format!("{}/{}", pkg_dir, entry_clean)
-                            });
-
-                            let resolved = if all_files_set.contains(&entry_path) {
-                                Some(entry_path)
-                            } else {
-                                let base = entry_path
-                                    .trim_end_matches(".js")
-                                    .trim_end_matches(".cjs")
-                                    .trim_end_matches(".mjs")
-                                    .trim_end_matches(".ts")
-                                    .trim_end_matches(".tsx")
-                                    .to_string();
-                                let src_base = if pkg_dir.is_empty() {
-                                    "src/index".to_string()
-                                } else {
-                                    format!("{}/src/index", pkg_dir)
-                                };
-                                [".ts", ".tsx", ".js", "/index.ts", "/index.js"]
-                                    .iter()
-                                    .find_map(|ext| {
-                                        let candidate =
-                                            normalize_code_path(&format!("{}{}", base, ext));
-                                        if all_files_set.contains(&candidate) {
-                                            return Some(candidate);
-                                        }
-                                        let src_candidate =
-                                            normalize_code_path(&format!("{}{}", src_base, ext));
-                                        if all_files_set.contains(&src_candidate) {
-                                            return Some(src_candidate);
-                                        }
-                                        None
-                                    })
-                            };
-
-                            if let Some(resolved_path) = resolved {
-                                package_map.insert(name.to_string(), resolved_path.clone());
-                                if let Some(exports) =
-                                    pkg.get("exports").and_then(|e| e.as_object())
-                                {
-                                    for (subpath, value) in exports {
-                                        if subpath == "." || subpath == "./package.json" {
-                                            continue;
-                                        }
-                                        let sub_entry =
-                                            value.as_str().map(|s| s.to_string()).or_else(|| {
-                                                value
-                                                    .get("import")
-                                                    .or_else(|| value.get("default"))
-                                                    .and_then(|v| v.as_str().map(|s| s.to_string()))
-                                            });
-                                        if let Some(sub) = sub_entry {
-                                            let sub_path =
-                                                normalize_code_path(&if pkg_dir.is_empty() {
-                                                    sub.trim_start_matches("./").to_string()
-                                                } else {
-                                                    format!(
-                                                        "{}/{}",
-                                                        pkg_dir,
-                                                        sub.trim_start_matches("./")
-                                                    )
-                                                });
-                                            let sub_key = format!(
-                                                "{}/{}",
-                                                name,
-                                                subpath.trim_start_matches("./")
-                                            );
-                                            if all_files_set.contains(&sub_path) {
-                                                package_map.insert(sub_key, sub_path);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } // if exists
-            dir = d.parent();
-        } // while dir
-    } // for file_list
-    if !package_map.is_empty() {
-        eprintln!("  Monorepo packages: {}", package_map.len());
+fn add_reference_edge(kg: &mut KnowledgeGraph, from: u64, to: u64, relation: &str, file: &str) {
+    if from == to {
+        return;
     }
+    let edge = crate::model::Edge::new(
+        0,
+        from,
+        to,
+        relation.to_string(),
+        1.0,
+        Source::CodeAnalysis {
+            file: file.to_string(),
+        },
+    );
+    let _ = kg.add_edge(edge);
+}
 
-    for parsed_file in &parsed_files {
+/// The definition a reference names, looked up from the closest scope
+/// outwards (inspired by GitNexus):
+///
+/// 1. the referencing file itself;
+/// 2. files it imports, then files those re-export from (one hop);
+/// 3. the whole project, only if the name has 4+ characters and exactly
+///    one definition.
+fn resolve_reference(
+    target_name: &str,
+    file: &str,
+    imports: Option<&HashSet<String>>,
+    transitive_imports: Option<&HashSet<String>>,
+    defs: &Definitions,
+    unique_global_lookup: &HashMap<String, usize>,
+) -> Option<usize> {
+    let candidates = defs.by_lookup.get(target_name)?;
+    let defined_in = |files: Option<&HashSet<String>>| {
+        let files = files?;
+        defs.find(candidates, |candidate_file| files.contains(candidate_file))
+    };
+    defs.find(candidates, |candidate_file| candidate_file == file)
+        .or_else(|| defined_in(imports))
+        .or_else(|| defined_in(transitive_imports))
+        .or_else(|| {
+            if target_name.len() >= 4 {
+                unique_global_lookup.get(target_name).copied()
+            } else {
+                None
+            }
+        })
+}
+
+/// Definitions that `from module import *` makes visible in a file: the
+/// public (not `_`-prefixed) definitions of the imported file.
+fn wildcard_import_targets(
+    import_text: &str,
+    file: &str,
+    package_map: &HashMap<String, String>,
+    all_files: &HashSet<String>,
+    defs: &Definitions,
+) -> Vec<u64> {
+    let first_line = import_text.lines().next().unwrap_or("");
+    if !first_line.contains("import *") {
+        return Vec::new();
+    }
+    let module_name = extract_module_from_import(import_text);
+    let Some(source_file) = package_map
+        .get(&module_name)
+        .cloned()
+        .or_else(|| resolve_import_to_file(&module_name, file, all_files))
+    else {
+        return Vec::new();
+    };
+    defs.by_file
+        .get(&source_file)
+        .into_iter()
+        .flatten()
+        .map(|&idx| &defs.entities[idx])
+        .filter(|entity| {
+            entity.node_type != "File"
+                && entity.node_type != "Import"
+                && !entity.name.starts_with('_')
+        })
+        .map(|entity| entity.id)
+        .collect()
+}
+
+/// For each file, the project files its imports resolve to.
+fn build_import_map(
+    parsed_files: &[ParsedCodeFile],
+    package_map: &HashMap<String, String>,
+    all_files: &HashSet<String>,
+) -> HashMap<String, HashSet<String>> {
+    let mut import_map = HashMap::new();
+    for parsed_file in parsed_files {
         let mut imported_files = HashSet::new();
         for imp in &parsed_file.imports {
-            // Extract module name from import statement
-            // Python: "from models import User" → "models"
-            // Python: "import os" → "os"
-            // TS/JS: "import { X } from './models'" → "./models"
-            // Rust: "use crate::model::Node" → "model"
-            let module_name = extract_module_from_import(imp, &parsed_file.path);
-            // Try package map first (monorepo: @trpc/server → packages/server/src/index.ts)
-            if let Some(pkg_file) = package_map.get(&module_name) {
-                imported_files.insert(pkg_file.clone());
+            // "from models import User" -> "models", "./models" stays as is,
+            // "use crate::model::Node" -> "model"
+            let module_name = extract_module_from_import(imp);
+            // Monorepo package names: @trpc/server -> packages/server/src/index.ts
+            if let Some(package_file) = package_map.get(&module_name) {
+                imported_files.insert(package_file.clone());
             }
             if let Some(resolved) =
-                resolve_import_to_file(&module_name, &parsed_file.path, &all_files_set)
+                resolve_import_to_file(&module_name, &parsed_file.path, all_files)
             {
-                imported_files.insert(resolved.clone());
-
-                // Python: "from package import submodule" — also resolve submodule files
-                // e.g. "from rest_framework import serializers" → rest_framework/serializers.py
-                let first_line = imp.lines().next().unwrap_or("");
-                if first_line.contains(" import ") && !first_line.starts_with("import ") {
-                    let after_import = first_line.split(" import ").last().unwrap_or("");
-                    let resolved_dir = std::path::Path::new(&resolved)
-                        .parent()
-                        .map(|p| normalize_code_path(&p.to_string_lossy()));
-                    if let Some(rdir) = resolved_dir {
-                        // If resolved is __init__.py, the dir is the package dir
-                        let pkg_dir = if resolved.ends_with("__init__.py")
-                            || resolved.ends_with("index.ts")
-                            || resolved.ends_with("index.js")
-                        {
-                            rdir
-                        } else {
-                            String::new()
-                        };
-                        if !pkg_dir.is_empty() {
-                            for name_part in after_import.split(',') {
-                                let name = name_part
-                                    .trim()
-                                    .split_whitespace()
-                                    .next()
-                                    .unwrap_or("")
-                                    .trim_matches('(')
-                                    .trim();
-                                if !name.is_empty()
-                                    && name
-                                        .chars()
-                                        .next()
-                                        .map(|c| c.is_lowercase())
-                                        .unwrap_or(false)
-                                {
-                                    // Might be a submodule — try to resolve as file
-                                    if let Some(sub) =
-                                        resolve_import_to_file(name, &resolved, &all_files_set)
-                                    {
-                                        imported_files.insert(sub);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                imported_files.extend(imported_submodules(imp, &resolved, all_files));
+                imported_files.insert(resolved);
             }
         }
         if !imported_files.is_empty() {
             import_map.insert(parsed_file.path.clone(), imported_files);
         }
     }
+    import_map
+}
 
-    let mut transitive_import_map: HashMap<String, HashSet<String>> = HashMap::new();
-    for (file, imports) in &import_map {
-        let mut transitive_files = HashSet::new();
-        for imported_file in imports {
-            if let Some(second_hop) = import_map.get(imported_file) {
-                transitive_files.extend(second_hop.iter().cloned());
-            }
-        }
-        if !transitive_files.is_empty() {
-            transitive_import_map.insert(file.clone(), transitive_files);
-        }
+/// Submodules named in `from package import a, b` when `package` resolved
+/// to its `__init__.py` or `index` file: `from rest_framework import
+/// serializers` also imports `rest_framework/serializers.py`.
+fn imported_submodules(
+    import_text: &str,
+    package_file: &str,
+    all_files: &HashSet<String>,
+) -> Vec<String> {
+    let first_line = import_text.lines().next().unwrap_or("");
+    if !first_line.contains(" import ") || first_line.starts_with("import ") {
+        return Vec::new();
+    }
+    let is_package_index = ["__init__.py", "index.ts", "index.js"]
+        .iter()
+        .any(|index| package_file.ends_with(index));
+    let package_dir = Path::new(package_file)
+        .parent()
+        .map(|dir| normalize_code_path(&dir.to_string_lossy()))
+        .unwrap_or_default();
+    if !is_package_index || package_dir.is_empty() {
+        return Vec::new();
     }
 
-    let unique_global_lookup = build_unique_global_lookup(&entities_by_lookup, &indexed_entities);
-    let mut file_node_ids: HashMap<String, u64> = HashMap::new();
+    let names = first_line.split(" import ").last().unwrap_or("");
+    names
+        .split(',')
+        .filter_map(|part| {
+            let name = part
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches('(')
+                .trim();
+            // Lowercase names are modules; capitalized ones are classes.
+            let is_module = name.chars().next().is_some_and(|c| c.is_lowercase());
+            if is_module {
+                resolve_import_to_file(name, package_file, all_files)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
 
-    // 2b. Create file nodes and resolve references with tier system
-    for parsed_file in &parsed_files {
-        // Create file-level node (use exact match, not substring lookup)
-        let file_node_id = if let Some(existing) = file_node_ids.get(&parsed_file.path) {
-            *existing
+/// Files reachable through one re-export: for each file, the files that
+/// its imported files import.
+fn transitive_imports(
+    import_map: &HashMap<String, HashSet<String>>,
+) -> HashMap<String, HashSet<String>> {
+    let mut transitive_map = HashMap::new();
+    for (file, imports) in import_map {
+        let second_hop: HashSet<String> = imports
+            .iter()
+            .filter_map(|imported_file| import_map.get(imported_file))
+            .flatten()
+            .cloned()
+            .collect();
+        if !second_hop.is_empty() {
+            transitive_map.insert(file.clone(), second_hop);
+        }
+    }
+    transitive_map
+}
+
+/// Entry files of the JavaScript/TypeScript packages in the project, keyed
+/// by package name (and `name/subpath` for subpath exports), read from the
+/// `package.json` files in the directories that contain code.
+fn package_entry_points(
+    base_dir: &Path,
+    parsed_files: &[ParsedCodeFile],
+    all_files: &HashSet<String>,
+) -> HashMap<String, String> {
+    let mut entry_points = HashMap::new();
+    let mut checked_dirs: HashSet<String> = HashSet::new();
+    for parsed_file in parsed_files {
+        let mut dir = Path::new(&parsed_file.path).parent();
+        while let Some(d) = dir {
+            if !checked_dirs.insert(normalize_code_path(&d.to_string_lossy())) {
+                break;
+            }
+            let package_dir = normalize_code_path(&base_dir.join(d).to_string_lossy());
+            let manifest = std::fs::read_to_string(base_dir.join(d).join("package.json"))
+                .ok()
+                .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok());
+            if let Some(manifest) = manifest {
+                add_package_entry_points(&mut entry_points, &manifest, &package_dir, all_files);
+            }
+            dir = d.parent();
+        }
+    }
+    entry_points
+}
+
+/// Record the entry points one `package.json` declares: `exports["."]`,
+/// else `main`, else `src/index.ts`; then its subpath exports.
+fn add_package_entry_points(
+    entry_points: &mut HashMap<String, String>,
+    manifest: &serde_json::Value,
+    package_dir: &str,
+    all_files: &HashSet<String>,
+) {
+    let Some(name) = manifest.get("name").and_then(|n| n.as_str()) else {
+        return;
+    };
+    let in_package = |path: &str| {
+        let path = path.trim_start_matches("./");
+        normalize_code_path(&if package_dir.is_empty() {
+            path.to_string()
         } else {
-            let mut fnode = Node::new(
-                0,
-                parsed_file.path.clone(),
-                "File".to_string(),
-                format!("Source file {}", parsed_file.path),
-                1.0,
-                Source::CodeAnalysis {
-                    file: parsed_file.path.clone(),
-                },
-            );
-            fnode.tier = ImportanceTier::Minor;
-            let node_id = kg.add_node(fnode).unwrap_or(0);
-            file_node_ids.insert(parsed_file.path.clone(), node_id);
-            node_id
-        };
+            format!("{}/{}", package_dir, path)
+        })
+    };
 
-        let imported_files = import_map.get(parsed_file.path.as_str());
-        let transitive_files = transitive_import_map.get(parsed_file.path.as_str());
+    let exports = manifest.get("exports");
+    let main_entry = exports
+        .and_then(|e| {
+            e.get(".")
+                .and_then(|dot| export_target(dot, &["import", "default", "require"]))
+                .or_else(|| e.as_str().map(String::from))
+        })
+        .or_else(|| {
+            manifest
+                .get("main")
+                .and_then(|m| m.as_str())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| "src/index.ts".to_string());
+    let Some(main_file) = resolve_package_entry(
+        &in_package(&main_entry),
+        &in_package("src/index"),
+        all_files,
+    ) else {
+        return;
+    };
+    entry_points.insert(name.to_string(), main_file);
 
-        // Handle "from X import *" — create edges to ALL public entities in X
-        for imp in &parsed_file.imports {
-            let first_line = imp.lines().next().unwrap_or("");
-            if first_line.contains("import *") || first_line.contains("import *") {
-                // Find which file this wildcard import resolves to
-                let module_name = extract_module_from_import(imp, &parsed_file.path);
-                let resolved = package_map.get(&module_name).cloned().or_else(|| {
-                    resolve_import_to_file(&module_name, &parsed_file.path, &all_files_set)
-                });
-
-                if let Some(src_file) = resolved {
-                    // Create edges to all public entities in that file
-                    let public_entities = entities_by_file
-                        .get(&src_file)
-                        .into_iter()
-                        .flat_map(|candidates| candidates.iter())
-                        .filter_map(|candidate_idx| {
-                            let candidate = &indexed_entities[*candidate_idx];
-                            if candidate.node_type == "File"
-                                || candidate.node_type == "Import"
-                                || candidate.name.starts_with('_')
-                            {
-                                None
-                            } else {
-                                Some(candidate.id)
-                            }
-                        });
-
-                    for target_id in public_entities {
-                        if file_node_id != 0 && file_node_id != target_id {
-                            let edge = crate::model::Edge::new(
-                                0,
-                                file_node_id,
-                                target_id,
-                                "uses_type".to_string(),
-                                1.0,
-                                Source::CodeAnalysis {
-                                    file: parsed_file.path.clone(),
-                                },
-                            );
-                            let _ = kg.add_edge(edge);
-                        }
-                    }
-                }
-            }
+    for (subpath, target) in exports.and_then(|e| e.as_object()).into_iter().flatten() {
+        if subpath == "." || subpath == "./package.json" {
+            continue;
         }
-
-        for reference in &parsed_file.references {
-            let target_name = &reference.target_name;
-            let lookup_candidates = match entities_by_lookup.get(target_name) {
-                Some(candidates) => candidates,
-                None => continue,
-            };
-
-            // Tier 1: same file — exact match in this file
-            let tier1 = lookup_candidates.iter().copied().find(|candidate_idx| {
-                let candidate = &indexed_entities[*candidate_idx];
-                candidate.file == parsed_file.path
-                    && candidate.node_type != "File"
-                    && candidate.node_type != "Import"
-            });
-
-            // Tier 2: import-scoped — defined in a file we import (or re-exported from)
-            let tier2 = if tier1.is_none() {
-                if let Some(imp_files) = imported_files {
-                    // Direct: entity defined in imported file
-                    let direct = lookup_candidates.iter().copied().find(|candidate_idx| {
-                        let candidate = &indexed_entities[*candidate_idx];
-                        candidate.node_type != "File"
-                            && candidate.node_type != "Import"
-                            && imp_files.contains(&candidate.file)
-                    });
-
-                    // If not found directly, follow re-exports (1 hop):
-                    // Check files imported BY our imported files
-                    if direct.is_some() {
-                        direct
-                    } else {
-                        if let Some(transitive_files) = transitive_files {
-                            lookup_candidates.iter().copied().find(|candidate_idx| {
-                                let candidate = &indexed_entities[*candidate_idx];
-                                candidate.node_type != "File"
-                                    && candidate.node_type != "Import"
-                                    && transitive_files.contains(&candidate.file)
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            // Tier 3: global — unique match across all files (skip if ambiguous)
-            let tier3 = if tier1.is_none() && tier2.is_none() && target_name.len() >= 4 {
-                unique_global_lookup.get(target_name).copied()
-            } else {
-                None
-            };
-
-            let target_node = tier1.or(tier2).or(tier3);
-
-            if let Some(target_idx) = target_node {
-                let target_id = indexed_entities[target_idx].id;
-                if file_node_id != 0 && file_node_id != target_id {
-                    let edge = crate::model::Edge::new(
-                        0,
-                        file_node_id,
-                        target_id,
-                        reference.ref_type.relation_type().to_string(),
-                        1.0,
-                        Source::CodeAnalysis {
-                            file: parsed_file.path.clone(),
-                        },
-                    );
-                    let _ = kg.add_edge(edge);
-                }
+        if let Some(target) = export_target(target, &["import", "default"]) {
+            let file = in_package(&target);
+            if all_files.contains(&file) {
+                let key = format!("{}/{}", name, subpath.trim_start_matches("./"));
+                entry_points.insert(key, file);
             }
         }
     }
+}
 
-    (files, entities)
+/// The file an `exports` entry points to: a string, or the first of
+/// `conditions` present in a conditions object, if that is a string.
+fn export_target(entry: &serde_json::Value, conditions: &[&str]) -> Option<String> {
+    entry.as_str().map(String::from).or_else(|| {
+        conditions
+            .iter()
+            .find_map(|condition| entry.get(*condition))
+            .and_then(|target| target.as_str())
+            .map(String::from)
+    })
+}
+
+/// Find a package's entry file in the project: `entry` itself, or, since
+/// it often names build output, the source file with the same stem or the
+/// package's `src/index`.
+fn resolve_package_entry(
+    entry: &str,
+    src_index: &str,
+    all_files: &HashSet<String>,
+) -> Option<String> {
+    if all_files.contains(entry) {
+        return Some(entry.to_string());
+    }
+    let stem = entry
+        .trim_end_matches(".js")
+        .trim_end_matches(".cjs")
+        .trim_end_matches(".mjs")
+        .trim_end_matches(".ts")
+        .trim_end_matches(".tsx");
+    [".ts", ".tsx", ".js", "/index.ts", "/index.js"]
+        .iter()
+        .flat_map(|ext| [format!("{}{}", stem, ext), format!("{}{}", src_index, ext)])
+        .map(|candidate| normalize_code_path(&candidate))
+        .find(|candidate| all_files.contains(candidate))
 }
 
 /// Extract module name from an import statement.
-fn extract_module_from_import(import_text: &str, _current_file: &str) -> String {
+fn extract_module_from_import(import_text: &str) -> String {
     // Use only first line for multiline imports
     let text = import_text.lines().next().unwrap_or("").trim();
 
     // Python: "from models import User" → "models"
-    if text.starts_with("from ") {
-        if let Some(module) = text.strip_prefix("from ") {
-            if let Some(idx) = module.find(" import") {
-                return module[..idx].trim().to_string();
-            }
-        }
+    if let Some(module) = text.strip_prefix("from ")
+        && let Some(idx) = module.find(" import")
+    {
+        return module[..idx].trim().to_string();
     }
 
     // Python: "import os" → "os"
-    if text.starts_with("import ") {
-        return text
-            .strip_prefix("import ")
-            .unwrap_or("")
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
+    if let Some(modules) = text.strip_prefix("import ") {
+        return modules.split(',').next().unwrap_or("").trim().to_string();
     }
 
     // TS/JS: "import { X } from './models'" or "import X from 'module'"
-    if text.contains("from ") {
-        if let Some(from_part) = text.split("from ").last() {
-            return from_part
-                .trim()
-                .trim_matches(|c| c == '\'' || c == '"' || c == ';')
-                .to_string();
-        }
+    if text.contains("from ")
+        && let Some(from_part) = text.split("from ").last()
+    {
+        return from_part
+            .trim()
+            .trim_matches(|c| c == '\'' || c == '"' || c == ';')
+            .to_string();
     }
 
     // Rust: "use crate::model::Node" → "model"
@@ -806,7 +801,7 @@ pub fn bootstrap_documents(config: &Config) -> Vec<(String, String)> {
 /// Conversations and documents produce text that needs to be passed to Haiku
 /// for semantic extraction (done by the /chartcode:start skill which orchestrates LLM calls).
 pub fn bootstrap(kg: &mut KnowledgeGraph, config: &Config, project_path: &Path) -> BootstrapReport {
-    let (files, code_entities) = bootstrap_code_at(kg, config, project_path);
+    let (files, code_entities) = bootstrap_code_at(kg, project_path);
 
     let conversation_texts = if config.sources.conversations {
         bootstrap_conversations(project_path)
@@ -854,16 +849,7 @@ mod tests {
     fn test_bootstrap_code_on_self() {
         // Bootstrap this repository itself
         let mut kg = KnowledgeGraph::new();
-        let config = Config {
-            sources: crate::config::SourcesConfig {
-                code: vec!["src/**/*.rs".into()],
-                conversations: false,
-                documents: vec![],
-            },
-            ..Config::default()
-        };
-
-        let (files, entities) = bootstrap_code(&mut kg, &config);
+        let (files, entities) = bootstrap_code(&mut kg);
 
         // We should find our own source files
         assert!(files > 0, "Should index at least one .rs file");
@@ -880,16 +866,7 @@ mod tests {
     #[test]
     fn test_bootstrap_code_entities_are_code_analysis_source() {
         let mut kg = KnowledgeGraph::new();
-        let config = Config {
-            sources: crate::config::SourcesConfig {
-                code: vec!["src/tier.rs".into()],
-                conversations: false,
-                documents: vec![],
-            },
-            ..Config::default()
-        };
-
-        bootstrap_code(&mut kg, &config);
+        bootstrap_code(&mut kg);
 
         for node in kg.all_nodes() {
             assert!(
@@ -933,8 +910,7 @@ class OwnerController {
         .unwrap();
 
         let mut kg = KnowledgeGraph::new();
-        let config = Config::default();
-        let (files, entities) = bootstrap_code_at(&mut kg, &config, dir.path());
+        let (files, entities) = bootstrap_code_at(&mut kg, dir.path());
 
         assert_eq!(files, 2, "Should index both Java files");
         assert!(entities > 0, "Should extract Java entities");
@@ -945,6 +921,23 @@ class OwnerController {
             "Expected OwnerController.java to reference OwnerRepository, got {:?}",
             references
         );
+    }
+
+    #[test]
+    fn test_bootstrap_twice_replaces_the_code_graph() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.py"), "class User:\n    pass\n").unwrap();
+        std::fs::write(
+            dir.path().join("b.py"),
+            "from a import User\n\n\ndef make():\n    return User()\n",
+        )
+        .unwrap();
+
+        let mut kg = KnowledgeGraph::new();
+        bootstrap_code_at(&mut kg, dir.path());
+        let first = (kg.stats().node_count, kg.stats().edge_count);
+        bootstrap_code_at(&mut kg, dir.path());
+        assert_eq!((kg.stats().node_count, kg.stats().edge_count), first);
     }
 
     #[test]

@@ -376,15 +376,7 @@ pub struct Node {
         let rules_dir = dir.path().join(".claude").join("rules");
 
         let mut kg = KnowledgeGraph::new();
-        let config = crate::config::Config {
-            sources: crate::config::SourcesConfig {
-                code: vec!["src/tier.rs".into(), "src/model.rs".into()],
-                conversations: false,
-                documents: vec![],
-            },
-            ..Default::default()
-        };
-        crate::bootstrap::bootstrap_code(&mut kg, &config);
+        crate::bootstrap::bootstrap_code(&mut kg);
 
         sync_rules(&kg, &rules_dir);
 
