@@ -114,8 +114,13 @@ fn extract_generic(
         _ => extract_entity_universal(node, source, file, entities, style, parent_type),
     }
 
-    // ── REFERENCE EXTRACTION (universal across languages) ──
-    extract_ref_universal(node, source, file, refs, style);
+    // ── REFERENCE EXTRACTION ──
+    // Java names the parts of calls and member accesses differently from
+    // the other grammars, so it has its own extractor.
+    match style {
+        LangStyle::Java => extract_java_refs(node, source, file, refs),
+        _ => extract_ref_universal(node, source, file, refs, style),
+    }
 
     // ── RECURSE ──
     // For Rust impl blocks, pass the type name as parent context
@@ -456,7 +461,7 @@ fn find_variable_declarator_name(node: &tree_sitter::Node, source: &[u8]) -> Opt
     None
 }
 
-/// Extract references — mostly universal across languages.
+/// Extract references for Rust, Python, TypeScript, JavaScript, Go and C#.
 fn extract_ref_universal(
     node: &tree_sitter::Node,
     source: &[u8],
@@ -472,9 +477,9 @@ fn extract_ref_universal(
         LangStyle::Python => kind == "call",
         LangStyle::TypeScript | LangStyle::JavaScript => kind == "call_expression",
         LangStyle::Go => kind == "call_expression",
-        LangStyle::Java | LangStyle::CSharp => {
-            kind == "method_invocation" || kind == "invocation_expression"
-        }
+        LangStyle::CSharp => kind == "invocation_expression",
+        // Handled by extract_java_refs.
+        LangStyle::Java => false,
     };
 
     if is_call {
@@ -538,9 +543,9 @@ fn extract_ref_universal(
         LangStyle::Python => kind == "attribute",
         LangStyle::TypeScript | LangStyle::JavaScript => kind == "member_expression",
         LangStyle::Go => kind == "selector_expression",
-        LangStyle::Java | LangStyle::CSharp => {
-            kind == "member_access_expression" || kind == "field_access"
-        }
+        LangStyle::CSharp => kind == "member_access_expression",
+        // Handled by extract_java_refs.
+        LangStyle::Java => false,
     };
 
     if is_field_access {
@@ -551,7 +556,6 @@ fn extract_ref_universal(
                 let p_kind = p.kind();
                 (p_kind == "call_expression"
                     || p_kind == "call"
-                    || p_kind == "method_invocation"
                     || p_kind == "invocation_expression")
                     && p.child_by_field_name("function")
                         .map(|f| f.id() == node.id())
@@ -595,7 +599,7 @@ fn extract_ref_universal(
         }
     }
 
-    // ── TYPE REFERENCES (Rust + TS + Java + C# + Go) ──
+    // ── TYPE REFERENCES (Rust + TS + Go) ──
     if kind == "type_identifier" || kind == "type_annotation" {
         let name = if kind == "type_identifier" {
             node_text(node, source).to_string()
@@ -735,6 +739,86 @@ fn extract_ref_universal(
             });
         }
     }
+}
+
+/// Extract the references a Java node makes. A `method_invocation` names
+/// the method in `name`, after an optional `object`; a `field_access`
+/// names the field in `field`; type names are `type_identifier`s.
+fn extract_java_refs(
+    node: &tree_sitter::Node,
+    source: &[u8],
+    file: &str,
+    refs: &mut Vec<CodeReference>,
+) {
+    match node.kind() {
+        // compute(), w.compute(), Widget.create()
+        "method_invocation" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                if node.child_by_field_name("object").is_some() {
+                    push_reference(refs, file, &name, source, RefType::MethodCall);
+                } else if !is_builtin(node_text(&name, source), LangStyle::Java) {
+                    push_reference(refs, file, &name, source, RefType::Calls);
+                }
+            }
+        }
+        // Owner::getName, this::compute; not the constructor reference
+        // Widget::new, which ends with the `new` keyword.
+        "method_reference" => {
+            if let Some(name) = last_child(node).filter(|n| n.kind() == "identifier") {
+                push_reference(refs, file, &name, source, RefType::MethodCall);
+            }
+        }
+        // w.size, this.size = size, w.size++
+        "field_access" => {
+            if let Some(field) = node.child_by_field_name("field") {
+                push_reference(refs, file, &field, source, member_access_ref_type(node));
+            }
+        }
+        "type_identifier" if !is_primitive_type(node_text(node, source), LangStyle::Java) => {
+            push_reference(refs, file, node, source, RefType::UsesType);
+        }
+        _ => {}
+    }
+}
+
+/// Whether a Java or C# member access writes the member (`x.size = 3`,
+/// `x.size += 1`, `x.size++`) or only reads it.
+fn member_access_ref_type(node: &tree_sitter::Node) -> RefType {
+    let written = node.parent().is_some_and(|parent| match parent.kind() {
+        "assignment_expression" => parent
+            .child_by_field_name("left")
+            .is_some_and(|left| left.id() == node.id()),
+        // Java ++ and --
+        "update_expression" => true,
+        _ => false,
+    });
+    if written {
+        RefType::WritesField
+    } else {
+        RefType::ReadsField
+    }
+}
+
+/// Record a reference to the name that `name_node` spells.
+fn push_reference(
+    refs: &mut Vec<CodeReference>,
+    file: &str,
+    name_node: &tree_sitter::Node,
+    source: &[u8],
+    ref_type: RefType,
+) {
+    refs.push(CodeReference {
+        source_file: file.into(),
+        source_line: name_node.start_position().row + 1,
+        target_name: node_text(name_node, source).to_string(),
+        ref_type,
+    });
+}
+
+fn last_child<'tree>(node: &tree_sitter::Node<'tree>) -> Option<tree_sitter::Node<'tree>> {
+    node.child_count()
+        .checked_sub(1)
+        .and_then(|last| node.child(last))
 }
 
 fn collect_python_superclass_names(
@@ -2015,6 +2099,74 @@ class PetController {
                 .any(|e| e.name == "PetController.OwnerRepository" && e.entity_type == "Field"),
             "Should not extract Java field entity using type name: {:?}",
             entities
+        );
+    }
+
+    /// Target and kind of the references in `refs` of one of `kinds`, in
+    /// source order.
+    fn refs_of<'a>(refs: &'a [CodeReference], kinds: &[RefType]) -> Vec<(&'a str, RefType)> {
+        refs.iter()
+            .filter(|r| kinds.contains(&r.ref_type))
+            .map(|r| (r.target_name.as_str(), r.ref_type.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn test_parse_file_java_method_calls() {
+        let code = r#"
+class OwnerService {
+    void sync(Owner owner) {
+        validate();
+        owner.save();
+        Owner.create();
+        this.repository.findAll().clear();
+        owners.stream().map(Owner::getName);
+        Supplier<Owner> factory = Owner::new;
+    }
+}
+"#;
+        let (_, refs) = parse_file(code, "OwnerService.java");
+        assert_eq!(
+            refs_of(&refs, &[RefType::Calls, RefType::MethodCall]),
+            [
+                ("validate", RefType::Calls),
+                ("save", RefType::MethodCall),
+                ("create", RefType::MethodCall),
+                ("clear", RefType::MethodCall),
+                ("findAll", RefType::MethodCall),
+                ("map", RefType::MethodCall),
+                ("stream", RefType::MethodCall),
+                ("getName", RefType::MethodCall),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_file_java_field_reads_and_writes() {
+        let code = r#"
+class Counter {
+    void update(Widget w) {
+        int s = w.size;
+        w.size = 3;
+        w.total += s;
+        w.count++;
+        --w.level;
+        this.last = -w.delta;
+    }
+}
+"#;
+        let (_, refs) = parse_file(code, "Counter.java");
+        assert_eq!(
+            refs_of(&refs, &[RefType::ReadsField, RefType::WritesField]),
+            [
+                ("size", RefType::ReadsField),
+                ("size", RefType::WritesField),
+                ("total", RefType::WritesField),
+                ("count", RefType::WritesField),
+                ("level", RefType::WritesField),
+                ("last", RefType::WritesField),
+                ("delta", RefType::ReadsField),
+            ]
         );
     }
 
