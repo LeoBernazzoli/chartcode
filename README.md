@@ -99,6 +99,7 @@ What the resolver handles:
 - Relative imports, also from parent directories: `from ..models import User`, `import { helper } from '../utils'`
 - Import paths with an extension, including the `.js` name of a TypeScript file: `import { db } from './db.js'` loads `db.ts`
 - Monorepo package imports: `import { TRPCError } from '@trpc/server'`
+- Subpaths that a package exports, traced from the build output they name back to the source: `import { observable } from '@trpc/server/observable'` loads `src/observable/index.ts`, not `dist/observable/index.mjs`
 - Rust `use` paths, module by module, also into the other crates of a Cargo workspace: `use crate::flags::defs::Flag`, `use ignore::gitignore::{Gitignore, GitignoreBuilder}`
 - Rust method calls by the types a file names: `set.is_empty()` links to `GlobSet::is_empty` only in a file that names `GlobSet`, in a `use`, a type or its own definitions, so `v.is_empty()` on a `Vec` elsewhere does not
 - Rust names from outside the project: after `use std::fmt::Debug`, `Debug` does not link to a project struct `Debug`
