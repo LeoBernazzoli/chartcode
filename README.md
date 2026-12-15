@@ -62,13 +62,17 @@ flowchart LR
    then the whole project, but only if the name has at least four
    characters and is defined exactly once there. Within a scope, the
    likeliest kind wins: `response.json()` names a method `json` rather than
-   an attribute `json`. Anything still ambiguous stays unlinked rather than
-   guessed. An import that several files could satisfy, such as two
-   `utils.py`, goes to the one nearest the importing file, and files are
-   read in name order, so indexing the same commit twice gives the same
-   graph. A Python import of a standard-library module, such as
-   `import logging`, does not go to a project file like `utils/logging.py`.
-   Indexing tRPC (940 files) takes about half a second on an Apple M6.
+   an attribute `json`. A Python name read through a module, such as
+   `u.slugify()` after `import app.utils as u`, is looked up only in that
+   module and in what it imports from another project module; through a
+   module outside the project, such as `np.zeros()`, it links nowhere.
+   Anything still ambiguous stays unlinked rather than guessed. An import
+   that several files could satisfy, such as two `utils.py`, goes to the
+   one nearest the importing file, and files are read in name order, so
+   indexing the same commit twice gives the same graph. A Python import of
+   a standard-library module, such as `import logging`, does not go to a
+   project file like `utils/logging.py`. Indexing tRPC (940 files) takes
+   about half a second on an Apple M6.
 2. **Rules.** `init` also writes `.claude/rules/`: a project map and the
    recorded decisions, which load in every session, and a rule for each
    source file with more than three definitions, listing how often each one
@@ -94,6 +98,8 @@ What the resolver handles:
 - Cross-file field access: `user.password_hash` in `auth.py` is a read of `User.password_hash` in `models.py`
 - Keyword-argument writes: `User(password_hash=...)`
 - Kinds of definition: Spring's `view().name(...)` is not a call of a field `name`, and in `public Basket Basket { get; set; }` the type `Basket` is not the property
+- Module imports, also with aliases or several modules at once: `import torch.nn.functional as F`, `import os, app.utils`
+- Python names read through the module an import binds: `F.relu(x)`, `app.utils.slugify(...)`, `plt.subplots()` after `from matplotlib import pyplot as plt`, and through a package's submodules, `mpl.colors.to_rgb(...)` after `import matplotlib as mpl`
 - Named and wildcard imports: `from models import User`, `from ._exceptions import *`
 - Submodules imported from a package, only from its directory: `from app import views` loads `app/views.py`, and so does `from . import views` in `app/`, also without an `__init__.py`
 - Relative imports, also from parent directories: `from ..models import User`, `import { helper } from '../utils'`
@@ -236,6 +242,14 @@ and the accuracy benchmark.
   of the same name, whatever the type it is called on. `Graph::new()` and
   `Node::new()` are both calls to `new`, so in a file that imports both
   types, neither is linked.
+- **Python names through modules.** A name read through a module, such
+  as `torch.nn.Module`, links only to a definition in that module or in
+  the module it imports the name from. One re-exported from further away
+  is not linked: `torch/nn/__init__.py` imports `Module` with `*` from a
+  package that imports it in turn. A module that the code loads at run
+  time, such as `importlib.import_module(...)`, or passes around as a
+  value is not known to be a module, so a name read through it is looked
+  up in the usual scopes instead.
 - **Project-wide matches can be wrong.** The last resolution step links
   any use of a name with a single definition in the project, of a kind
   the use can name, even where the code means a library member of the

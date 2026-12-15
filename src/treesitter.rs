@@ -665,6 +665,7 @@ fn extract_ref_universal(
                             source_line: node.start_position().row + 1,
                             target_name: name,
                             ref_type: RefType::Calls,
+                            qualifier: None,
                         });
                     }
                 }
@@ -680,6 +681,7 @@ fn extract_ref_universal(
                             source_line: node.start_position().row + 1,
                             target_name: node_text(&method, source).to_string(),
                             ref_type: RefType::MethodCall,
+                            qualifier: python_qualifier(&func, source, style),
                         });
                     }
                 }
@@ -694,6 +696,7 @@ fn extract_ref_universal(
                             source_line: node.start_position().row + 1,
                             target_name: name.to_string(),
                             ref_type: RefType::Calls,
+                            qualifier: None,
                         });
                     }
                 }
@@ -756,6 +759,7 @@ fn extract_ref_universal(
                     } else {
                         RefType::ReadsField
                     },
+                    qualifier: python_qualifier(node, source, style),
                 });
             }
         }
@@ -780,6 +784,7 @@ fn extract_ref_universal(
                 source_line: node.start_position().row + 1,
                 target_name: name,
                 ref_type: RefType::UsesType,
+                qualifier: None,
             });
         }
     }
@@ -791,13 +796,14 @@ fn extract_ref_universal(
     {
         let mut names = std::collections::BTreeSet::new();
         collect_python_superclass_names(&superclasses, source, &mut names);
-        for name in names {
+        for (name, qualifier) in names {
             if !is_builtin(&name, style) && !is_primitive_type(&name, style) {
                 refs.push(CodeReference {
                     source_file: file.into(),
                     source_line: node.start_position().row + 1,
                     target_name: name,
                     ref_type: RefType::UsesType,
+                    qualifier,
                 });
             }
         }
@@ -814,6 +820,7 @@ fn extract_ref_universal(
                 source_line: node.start_position().row + 1,
                 target_name: name,
                 ref_type: RefType::WritesField,
+                qualifier: None,
             });
         }
     }
@@ -850,6 +857,7 @@ fn extract_ref_universal(
                         source_line: node.start_position().row + 1,
                         target_name: name,
                         ref_type: RefType::UsesType,
+                        qualifier: None,
                     });
                 }
             }
@@ -865,6 +873,7 @@ fn extract_ref_universal(
                         source_line: node.start_position().row + 1,
                         target_name: name,
                         ref_type: RefType::UsesType,
+                        qualifier: None,
                     });
                 }
             }
@@ -882,6 +891,7 @@ fn extract_ref_universal(
                 source_line: node.start_position().row + 1,
                 target_name: name,
                 ref_type: RefType::UsesType,
+                qualifier: None,
             });
         }
     }
@@ -898,6 +908,7 @@ fn extract_ref_universal(
                 source_line: node.start_position().row + 1,
                 target_name: name,
                 ref_type: RefType::UsesType,
+                qualifier: None,
             });
         }
     }
@@ -1133,6 +1144,7 @@ fn push_reference(
         source_line: name_node.start_position().row + 1,
         target_name: node_text(name_node, source).to_string(),
         ref_type,
+        qualifier: None,
     });
 }
 
@@ -1142,31 +1154,40 @@ fn last_child<'tree>(node: &tree_sitter::Node<'tree>) -> Option<tree_sitter::Nod
         .and_then(|last| node.child(last))
 }
 
+/// The type names in the base class list of a Python class, each with its
+/// qualifier (see [`CodeReference::qualifier`]): `Base` for `Base`, and
+/// `Base` qualified by `models` for `models.Base`.
 fn collect_python_superclass_names(
     node: &tree_sitter::Node,
     source: &[u8],
-    names: &mut std::collections::BTreeSet<String>,
+    names: &mut std::collections::BTreeSet<(String, Option<String>)>,
 ) {
     match node.kind() {
         "attribute" => {
             if let Some(attr) = node.child_by_field_name("attribute") {
                 let name = node_text(&attr, source).to_string();
                 if looks_like_python_type_name(&name) {
-                    names.insert(name);
+                    names.insert((name, python_qualifier(node, source, LangStyle::Python)));
                 }
             }
+            // Not its last identifier, the name just read without its
+            // qualifier.
+            if let Some(object) = node.child_by_field_name("object") {
+                collect_python_superclass_names(&object, source, names);
+            }
+            return;
         }
         "dotted_name" => {
             if let Some(name) = node_text(node, source).rsplit('.').next()
                 && looks_like_python_type_name(name)
             {
-                names.insert(name.to_string());
+                names.insert((name.to_string(), None));
             }
         }
         "identifier" => {
             let name = node_text(node, source).to_string();
             if looks_like_python_type_name(&name) {
-                names.insert(name);
+                names.insert((name, None));
             }
         }
         _ => {}
@@ -1175,6 +1196,35 @@ fn collect_python_superclass_names(
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_python_superclass_names(&child, source, names);
+    }
+}
+
+/// The qualifier of a reference that a Python `attribute` node makes (see
+/// [`CodeReference::qualifier`]). None in other languages.
+fn python_qualifier(
+    attribute: &tree_sitter::Node,
+    source: &[u8],
+    style: LangStyle,
+) -> Option<String> {
+    if style != LangStyle::Python {
+        return None;
+    }
+    let object = attribute.child_by_field_name("object")?;
+    Some(python_dotted_name(&object, source).unwrap_or_else(|| node_text(&object, source).into()))
+}
+
+/// The dotted name that a Python expression spells, if it is a name or a
+/// chain of attributes on one: `app.models` for `app.models` and for
+/// `app . models`.
+fn python_dotted_name(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "identifier" => Some(node_text(node, source).to_string()),
+        "attribute" => {
+            let object = python_dotted_name(&node.child_by_field_name("object")?, source)?;
+            let attribute = node.child_by_field_name("attribute")?;
+            Some(format!("{object}.{}", node_text(&attribute, source)))
+        }
+        _ => None,
     }
 }
 
@@ -1483,6 +1533,13 @@ pub struct CodeReference {
     pub source_line: usize,
     pub target_name: String,
     pub ref_type: RefType,
+    /// What the name is looked up on, for a Python reference to an
+    /// attribute: `u` in `u.slugify()`, `app.models` in `app.models.User`,
+    /// `self` in `self.save()`, `get_ax()` in `get_ax().plot()`. A dotted
+    /// name is written without spaces, any other expression as in the
+    /// source. None for a name on its own, such as `slugify()`, and in
+    /// other languages.
+    pub qualifier: Option<String>,
 }
 
 /// Parse Rust source and return its definitions only (no references).
@@ -1537,6 +1594,7 @@ fn extract_references(
                                 source_line: node.start_position().row + 1,
                                 target_name: node_text(&method_node, source).to_string(),
                                 ref_type: RefType::MethodCall,
+                                qualifier: None,
                             });
                         }
                     }
@@ -1571,6 +1629,7 @@ fn extract_references(
                                 source_line: node.start_position().row + 1,
                                 target_name: name,
                                 ref_type: RefType::Calls,
+                                qualifier: None,
                             });
                         }
                     }
@@ -1584,6 +1643,7 @@ fn extract_references(
                                 source_line: node.start_position().row + 1,
                                 target_name: name.to_string(),
                                 ref_type: RefType::Calls,
+                                qualifier: None,
                             });
                         }
                     }
@@ -1624,6 +1684,7 @@ fn extract_references(
                     } else {
                         RefType::ReadsField
                     },
+                    qualifier: None,
                 });
             }
         }
@@ -1635,6 +1696,7 @@ fn extract_references(
                     source_line: node.start_position().row + 1,
                     target_name: name,
                     ref_type: RefType::UsesType,
+                    qualifier: None,
                 });
             }
         }
@@ -1648,6 +1710,7 @@ fn extract_references(
                         source_line: node.start_position().row + 1,
                         target_name: name,
                         ref_type: RefType::WritesField,
+                        qualifier: None,
                     });
                 }
             }
@@ -2409,6 +2472,51 @@ class Settings:
                 ("Outer.inner", "this.inner = Inner()", 14),
                 ("Inner.value", "self.value = 1", 9),
             ])
+        );
+    }
+
+    #[test]
+    fn test_parse_file_python_references_keep_their_qualifier() {
+        let code = r#"
+import app.utils as u
+
+
+class Admin(app.models.User, Base):
+    def save(self):
+        u.slugify(self.name)
+        app . models.User()
+        get_ax().plot()
+        self.count = slugify()
+"#;
+        let (_entities, refs) = parse_file(code, "app/admin.py");
+        let mut found: Vec<(&str, RefType, Option<&str>)> = refs
+            .iter()
+            .map(|r| {
+                (
+                    r.target_name.as_str(),
+                    r.ref_type.clone(),
+                    r.qualifier.as_deref(),
+                )
+            })
+            .collect();
+        found.sort_by_key(|(name, _, qualifier)| (*name, *qualifier));
+        use RefType::*;
+        assert_eq!(
+            found,
+            [
+                ("Base", UsesType, None),
+                ("User", UsesType, Some("app.models")),
+                ("User", ReadsField, Some("app.models")),
+                ("User", MethodCall, Some("app.models")),
+                ("count", WritesField, Some("self")),
+                ("get_ax", Calls, None),
+                ("models", ReadsField, Some("app")),
+                ("models", ReadsField, Some("app")),
+                ("name", ReadsField, Some("self")),
+                ("plot", MethodCall, Some("get_ax()")),
+                ("slugify", Calls, None),
+                ("slugify", MethodCall, Some("u")),
+            ]
         );
     }
 
