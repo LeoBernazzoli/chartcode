@@ -90,7 +90,7 @@ mod tests {
             source_line: 1,
             target_name: target.into(),
             ref_type: rt,
-            receiver_classes: Vec::new(),
+            receiver_class: None,
         }
     }
 

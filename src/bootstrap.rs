@@ -5,6 +5,7 @@ use crate::graph::KnowledgeGraph;
 use crate::model::{Node, NodeId, Source};
 use crate::tier::ImportanceTier;
 use crate::treesitter;
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -162,6 +163,9 @@ struct IndexedEntity {
     /// The class or other type that the definition is a member of, for a
     /// field or a method (see [`treesitter::member_owner`]).
     owner: Option<String>,
+    /// The base classes that the definition of a class names (see
+    /// [`treesitter::base_classes`]).
+    bases: Vec<String>,
 }
 
 fn entity_lookup_keys(name: &str) -> Vec<String> {
@@ -238,17 +242,17 @@ fn index_code(kg: &mut KnowledgeGraph, base_dir: &Path) -> (usize, usize) {
     };
 
     // Pass 2: resolve references, from the closest scope outwards.
-    let import_map = build_import_map(&parsed_files, &project);
-    let transitive_import_map = transitive_imports(&import_map);
+    let statements = parsed_files
+        .iter()
+        .map(|file| (file.path.as_str(), file.imports.as_slice()));
+    let scopes = ImportMaps::new(&project, statements);
     for parsed_file in &parsed_files {
         let file = parsed_file.path.as_str();
         let file_node_id = add_file_node(kg, file);
         if file_node_id == 0 {
             continue;
         }
-        let imports = import_map.get(file);
-        let transitive = transitive_import_map.get(file);
-        project.add_reference_edges(kg, parsed_file, file_node_id, imports, transitive);
+        project.add_reference_edges(kg, parsed_file, file_node_id, &scopes);
     }
 
     let entities = parsed_files.iter().map(|file| file.entities.len()).sum();
@@ -283,18 +287,109 @@ pub fn reindex_file(kg: &mut KnowledgeGraph, base_dir: &Path, file: &str, source
     let entity_ids: Vec<NodeId> = ids.into_iter().flatten().collect();
 
     let project = Project::from_graph(kg, base_dir, file, &entity_ids);
-    let imports = project.resolve_imports(file, &parsed.imports);
-    // Files one re-export away, as `transitive_imports` finds them.
-    let imports_of = recorded_imports(kg, &imports);
-    let transitive: HashSet<String> = imports
-        .iter()
-        .flat_map(|imported| {
-            let statements = imports_of.get(imported).map(Vec::as_slice);
-            project.resolve_imports(imported, statements.unwrap_or_default())
-        })
-        .collect();
-    project.add_reference_edges(kg, &parsed, file_node_id, Some(&imports), Some(&transitive));
+    let scopes = ReindexScopes::new(&project, file, recorded_imports(kg));
+    project.add_reference_edges(kg, &parsed, file_node_id, &scopes);
     parsed.entities.len()
+}
+
+/// Where the references of a file look for a name besides the file itself
+/// (see [`resolve_reference`]).
+#[derive(Clone, Copy)]
+struct FileScope<'a> {
+    /// The project files that its imports load.
+    imports: Option<&'a HashSet<String>>,
+    /// The files that those re-export from, one hop further.
+    transitive: Option<&'a HashSet<String>>,
+}
+
+/// The [`FileScope`] of each project file. A reference through `self` can
+/// need another file's: the base classes of a class are looked up in the
+/// module that defines it.
+trait Scopes {
+    fn of(&self, file: &str) -> FileScope<'_>;
+}
+
+/// The scope of every file, worked out from its import statements.
+struct ImportMaps {
+    /// File -> the project files that its imports load.
+    imports: HashMap<String, HashSet<String>>,
+    /// File -> the files one re-export away (see [`transitive_imports`]).
+    transitive: HashMap<String, HashSet<String>>,
+}
+
+impl ImportMaps {
+    /// The scopes of the files with the import statements `statements`.
+    fn new<'a>(
+        project: &Project,
+        statements: impl IntoIterator<Item = (&'a str, &'a [String])>,
+    ) -> Self {
+        let imports = build_import_map(statements, project);
+        let transitive = transitive_imports(&imports);
+        ImportMaps {
+            imports,
+            transitive,
+        }
+    }
+}
+
+impl Scopes for ImportMaps {
+    fn of(&self, file: &str) -> FileScope<'_> {
+        FileScope {
+            imports: self.imports.get(file),
+            transitive: self.transitive.get(file),
+        }
+    }
+}
+
+/// The scopes for indexing one file again, as `init` finds them, from the
+/// import statements that the graph records: the file's own up front, the
+/// others' the first time one is needed.
+struct ReindexScopes<'a> {
+    project: &'a Project,
+    file: &'a str,
+    /// File -> its import statements.
+    statements: HashMap<String, Vec<String>>,
+    own: ImportMaps,
+    others: OnceCell<ImportMaps>,
+}
+
+impl<'a> ReindexScopes<'a> {
+    fn new(project: &'a Project, file: &'a str, statements: HashMap<String, Vec<String>>) -> Self {
+        let resolve = |file: &str| {
+            let imports = statements.get(file).map(Vec::as_slice);
+            project.resolve_imports(file, imports.unwrap_or_default())
+        };
+        let imports = resolve(file);
+        let transitive: HashSet<String> = imports.iter().flat_map(|f| resolve(f)).collect();
+        let own = ImportMaps {
+            imports: HashMap::from([(file.to_string(), imports)]),
+            transitive: HashMap::from([(file.to_string(), transitive)]),
+        };
+        ReindexScopes {
+            project,
+            file,
+            statements,
+            own,
+            others: OnceCell::new(),
+        }
+    }
+}
+
+impl Scopes for ReindexScopes<'_> {
+    fn of(&self, file: &str) -> FileScope<'_> {
+        if file == self.file {
+            return self.own.of(file);
+        }
+        self.others
+            .get_or_init(|| {
+                let statements = self
+                    .statements
+                    .iter()
+                    .map(|(file, statements)| (file.as_str(), statements.as_slice()));
+                ImportMaps::new(self.project, statements)
+            })
+            .of(file)
+    }
 }
 
 /// What the references of a file are resolved against.
@@ -362,13 +457,13 @@ impl Project {
         kg: &mut KnowledgeGraph,
         parsed_file: &ParsedCodeFile,
         file_node_id: NodeId,
-        imports: Option<&HashSet<String>>,
-        transitive: Option<&HashSet<String>>,
+        scopes: &dyn Scopes,
     ) {
         let file = parsed_file.path.as_str();
         let Some(language) = treesitter::language_of(file) else {
             return;
         };
+        let scope = scopes.of(file);
         // The names an import makes visible are those a type use can name:
         // in Python, classes, functions and module-level constants.
         let imported_kinds = treesitter::RefType::UsesType.target_kinds(language);
@@ -385,14 +480,21 @@ impl Project {
                 add_reference_edge(kg, file_node_id, target_id, "uses_type", file);
             }
         }
+        // The classes each receiver class looks in for members.
+        let mut lineages: HashMap<&str, Vec<usize>> = HashMap::new();
         for reference in &parsed_file.references {
+            let lineage = reference.receiver_class.as_deref().map(|class| {
+                lineages
+                    .entry(class)
+                    .or_insert_with(|| self.defs.lineage(class, file, scopes))
+                    .as_slice()
+            });
             let target = resolve_reference(
                 &reference.target_name,
-                &reference.receiver_classes,
+                lineage,
                 reference.ref_type.target_kinds(language),
                 file,
-                imports,
-                transitive,
+                scope,
                 &self.defs,
             );
             if let Some(target_idx) = target {
@@ -450,6 +552,10 @@ impl Definitions {
             node_type: node_type.to_string(),
             file: file.to_string(),
             owner: treesitter::member_owner(name, node_type, definition).map(str::to_string),
+            bases: treesitter::base_classes(file, node_type, definition)
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
         });
         self.by_file
             .entry(file.to_string())
@@ -496,7 +602,119 @@ impl Definitions {
         let defined_once = candidates.iter().all(|&idx| self.entities[idx].id == id);
         (defined_once && self.kind_rank(first, kinds).is_some()).then_some(first)
     }
+
+    /// The definition that `name` names in `file`, looked up from the
+    /// closest scope outwards (inspired by GitNexus):
+    ///
+    /// 1. `file` itself;
+    /// 2. files it imports, then files those re-export from (one hop), as
+    ///    `scope` tells;
+    /// 3. the whole project, only if the name has 4+ characters and exactly
+    ///    one definition there, of whatever kind.
+    ///
+    /// Only definitions of one of `kinds`, the kinds the reference can name
+    /// (see [`treesitter::RefType::target_kinds`]), are candidates, in every
+    /// scope. Within a scope, the kind that comes first in `kinds` wins.
+    fn in_scope(&self, name: &str, kinds: &[&str], file: &str, scope: FileScope) -> Option<usize> {
+        let candidates = self.by_lookup.get(name)?;
+        let defined_in = |files: Option<&HashSet<String>>| {
+            let files = files?;
+            self.find(candidates, kinds, |candidate| {
+                files.contains(&candidate.file)
+            })
+        };
+        self.find(candidates, kinds, |candidate| candidate.file == file)
+            .or_else(|| defined_in(scope.imports))
+            .or_else(|| defined_in(scope.transitive))
+            .or_else(|| {
+                if name.len() >= 4 {
+                    self.unique(candidates, kinds)
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// The definition of `name`, of one of `kinds`, that is a member of the
+    /// class `class` (an index into `entities`): one whose owner is named
+    /// like the class, in the class's file.
+    fn member(&self, class: usize, name: &str, kinds: &[&str]) -> Option<usize> {
+        let class = &self.entities[class];
+        let candidates = self.by_lookup.get(name)?;
+        self.find(candidates, kinds, |candidate| {
+            candidate.owner.as_deref() == Some(class.name.as_str()) && candidate.file == class.file
+        })
+    }
+
+    /// The classes in which a reference through the receiver of a method
+    /// of `class`, in `file`, looks for a member, as indexes into
+    /// `entities`: the class, then its base classes, theirs, and so on, in
+    /// the order Python looks for an attribute in them: depth first, from
+    /// left to right. Python's order differs from it only when two bases
+    /// share a base of their own.
+    ///
+    /// The class is looked up in `file`, and the bases of each class in the
+    /// module that defines it, which can be another one (see
+    /// [`Self::in_scope`]), by their last name: `Base` for `module.Base`.
+    /// Two classes of one module with the same name share their bases, as
+    /// they share their members.
+    /// A class that comes back is left out, such as `orig.sdist` in `class
+    /// sdist(orig.sdist)`, which its name cannot tell apart from the class
+    /// itself.
+    fn lineage(&self, class: &str, file: &str, scopes: &dyn Scopes) -> Vec<usize> {
+        let mut lineage: Vec<usize> = Vec::new();
+        let mut pending: Vec<usize> = self
+            .in_scope(class, CLASS_KINDS, file, scopes.of(file))
+            .into_iter()
+            .collect();
+        while let Some(next) = pending.pop() {
+            let entity = &self.entities[next];
+            let seen = lineage.iter().any(|&seen| {
+                let seen = &self.entities[seen];
+                seen.name == entity.name && seen.file == entity.file
+            });
+            if seen {
+                continue;
+            }
+            lineage.push(next);
+            let scope = scopes.of(&entity.file);
+            let bases: Vec<usize> = self
+                .bases_of(entity)
+                .into_iter()
+                .filter_map(|base| {
+                    let name = base.rsplit('.').next().unwrap_or(base);
+                    self.in_scope(name, CLASS_KINDS, &entity.file, scope)
+                })
+                .collect();
+            pending.extend(bases.into_iter().rev());
+        }
+        lineage
+    }
+
+    /// The bases that the classes named like `class` in its file name,
+    /// once each, in order.
+    fn bases_of(&self, class: &IndexedEntity) -> Vec<&str> {
+        let mut bases: Vec<&str> = Vec::new();
+        let same_named = self
+            .by_file
+            .get(&class.file)
+            .into_iter()
+            .flatten()
+            .map(|&idx| &self.entities[idx])
+            .filter(|entity| entity.node_type == "Struct" && entity.name == class.name);
+        for entity in same_named {
+            for base in &entity.bases {
+                if !bases.contains(&base.as_str()) {
+                    bases.push(base);
+                }
+            }
+        }
+        bases
+    }
 }
+
+/// The kinds of definition that a class is indexed as.
+const CLASS_KINDS: &[&str] = &["Struct"];
 
 /// Add every parsed entity as a node. Imports become nodes too, but are not
 /// candidates for reference resolution.
@@ -556,13 +774,11 @@ fn add_file_node(kg: &mut KnowledgeGraph, path: &str) -> u64 {
     kg.add_node(file_node(path)).unwrap_or(0)
 }
 
-/// The import statements the graph records for each of `files`.
-fn recorded_imports(kg: &KnowledgeGraph, files: &HashSet<String>) -> HashMap<String, Vec<String>> {
+/// The import statements the graph records for each file.
+fn recorded_imports(kg: &KnowledgeGraph) -> HashMap<String, Vec<String>> {
     let mut imports: HashMap<String, Vec<String>> = HashMap::new();
     for node in kg.nodes_by_type("Import") {
-        if let Source::CodeAnalysis { file } = &node.source
-            && files.contains(file)
-        {
+        if let Source::CodeAnalysis { file } = &node.source {
             imports
                 .entry(file.clone())
                 .or_default()
@@ -589,64 +805,23 @@ fn add_reference_edge(kg: &mut KnowledgeGraph, from: u64, to: u64, relation: &st
     let _ = kg.add_edge(edge);
 }
 
-/// The definition a reference names, looked up from the closest scope
-/// outwards (inspired by GitNexus):
-///
-/// 1. the referencing file itself;
-/// 2. files it imports, then files those re-export from (one hop);
-/// 3. the whole project, only if the name has 4+ characters and exactly
-///    one definition there, of whatever kind.
-///
-/// Only definitions of one of `kinds`, the kinds the reference can name
-/// (see [`treesitter::RefType::target_kinds`]), are candidates, in every
-/// scope. Within a scope, the kind that comes first in `kinds` wins.
-///
-/// A reference through the receiver of a method, such as `self.x` in
-/// Python, first names a member of the receiver's class, or else of one
-/// of its `receiver_classes` after it, in that order. Each class is
-/// looked up as above, and its members in the file that defines it.
-/// Only if none of them has the member does the reference name whatever
-/// is in scope, as any other reference does.
+/// The definition a reference in `file` names: the first member that a
+/// class of `lineage` has (see [`Definitions::lineage`]), for a reference
+/// through the receiver of a method, such as `self.x` in Python, and else
+/// whatever is in scope (see [`Definitions::in_scope`]).
 fn resolve_reference(
     target_name: &str,
-    receiver_classes: &[String],
+    lineage: Option<&[usize]>,
     kinds: &[&str],
     file: &str,
-    imports: Option<&HashSet<String>>,
-    transitive_imports: Option<&HashSet<String>>,
+    scope: FileScope,
     defs: &Definitions,
 ) -> Option<usize> {
-    let in_scope = |name: &str, kinds: &[&str]| {
-        let candidates = defs.by_lookup.get(name)?;
-        let defined_in = |files: Option<&HashSet<String>>| {
-            let files = files?;
-            defs.find(candidates, kinds, |candidate| {
-                files.contains(&candidate.file)
-            })
-        };
-        defs.find(candidates, kinds, |candidate| candidate.file == file)
-            .or_else(|| defined_in(imports))
-            .or_else(|| defined_in(transitive_imports))
-            .or_else(|| {
-                if name.len() >= 4 {
-                    defs.unique(candidates, kinds)
-                } else {
-                    None
-                }
-            })
-    };
-    let member_of = |class: &String| {
-        // Classes are indexed as `Struct`s.
-        let class_file = &defs.entities[in_scope(class, &["Struct"])?].file;
-        let candidates = defs.by_lookup.get(target_name)?;
-        defs.find(candidates, kinds, |candidate| {
-            candidate.owner.as_ref() == Some(class) && &candidate.file == class_file
-        })
-    };
-    receiver_classes
+    lineage
+        .unwrap_or_default()
         .iter()
-        .find_map(member_of)
-        .or_else(|| in_scope(target_name, kinds))
+        .find_map(|&class| defs.member(class, target_name, kinds))
+        .or_else(|| defs.in_scope(target_name, kinds, file, scope))
 }
 
 /// Definitions that a Python `from module import *` makes visible in a
@@ -688,15 +863,15 @@ fn wildcard_import_targets(
 }
 
 /// For each file, the project files its imports resolve to.
-fn build_import_map(
-    parsed_files: &[ParsedCodeFile],
+fn build_import_map<'a>(
+    statements: impl IntoIterator<Item = (&'a str, &'a [String])>,
     project: &Project,
 ) -> HashMap<String, HashSet<String>> {
     let mut import_map = HashMap::new();
-    for parsed_file in parsed_files {
-        let imported_files = project.resolve_imports(&parsed_file.path, &parsed_file.imports);
+    for (file, imports) in statements {
+        let imported_files = project.resolve_imports(file, imports);
         if !imported_files.is_empty() {
-            import_map.insert(parsed_file.path.clone(), imported_files);
+            import_map.insert(file.to_string(), imported_files);
         }
     }
     import_map
@@ -2446,6 +2621,173 @@ class Model:
         assert_eq!(
             without_ids(&kg),
             without_ids(&indexed_from_scratch(dir.path()))
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_follows_python_base_classes_across_modules() {
+        let dir = tempdir().unwrap();
+        // `User` derives from `Model`, in models.py, which derives from
+        // `Record`, in records.py. Users.py does not show `Record`, and
+        // only models.py's import tells it apart from the one in
+        // legacy.py. `Admin`, in users.py, has a `save` and a `key` too.
+        let users = "\
+from app.models import Model
+from app.audit import Auditable
+
+
+class Admin:
+    def __init__(self):
+        self.key = 0
+
+    def save(self):
+        pass
+
+
+class User(Model, Auditable):
+    def store(self):
+        self.save()
+        self.delete()
+        self.log()
+        return self.key
+";
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "app/records.py",
+                    "\
+class Record:
+    def __init__(self):
+        self.key = None
+
+    def save(self):
+        return self.key
+",
+                ),
+                ("app/legacy.py", "class Record:\n    pass\n"),
+                (
+                    "app/models.py",
+                    "\
+from app.records import Record
+
+
+class Model(Record):
+    def delete(self):
+        pass
+",
+                ),
+                (
+                    "app/audit.py",
+                    "\
+class Auditable:
+    def save(self):
+        pass
+
+    def log(self):
+        pass
+",
+                ),
+                ("app/users.py", users),
+            ],
+        );
+
+        let mut kg = indexed_from_scratch(dir.path());
+
+        // Depth first: `Record`, through `Model`, comes before `Auditable`.
+        assert_eq!(
+            references_from(&kg, "app/users.py"),
+            named(&[
+                ("calls", "Auditable.log"),
+                ("calls", "Model.delete"),
+                ("calls", "Record.save"),
+                ("reads", "Record.key"),
+                ("uses_type", "Auditable"),
+                ("uses_type", "Model"),
+                ("writes", "Admin.key"),
+            ])
+        );
+        assert_eq!(
+            referencing_files(&kg, "Record.key", "app/records.py"),
+            ["app/records.py", "app/users.py"]
+        );
+
+        // Indexing users.py again finds the bases from the graph alone.
+        reindex_file(&mut kg, dir.path(), "app/users.py", users);
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
+        );
+
+        // With `Auditable` first, its `save` comes first.
+        let users = users.replace("User(Model, Auditable)", "User(Auditable, Model)");
+        write_files(dir.path(), &[("app/users.py", &users)]);
+        reindex_file(&mut kg, dir.path(), "app/users.py", &users);
+        let references = references_from(&kg, "app/users.py");
+        assert!(references.contains(&("calls".to_string(), "Auditable.save".to_string())));
+        assert!(!references.contains(&("calls".to_string(), "Record.save".to_string())));
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_python_lineage_stops_at_a_class_that_comes_back() {
+        let dir = tempdir().unwrap();
+        // `Alpha` and `Beta` derive from each other, and `sdist` from a
+        // class of the same name, which the lookup takes for itself.
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "app/alpha.py",
+                    "\
+from app.beta import Beta
+
+
+class Alpha(Beta):
+    def run(self):
+        return self.value
+",
+                ),
+                (
+                    "app/beta.py",
+                    "\
+from app.alpha import Alpha
+
+
+class Beta(Alpha):
+    def __init__(self):
+        self.value = 1
+",
+                ),
+                (
+                    "app/sdist.py",
+                    "\
+import app.orig as orig
+
+
+class sdist(orig.sdist):
+    def run(self):
+        return self.files()
+
+    def files(self):
+        return []
+",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            references_from(&kg, "app/alpha.py"),
+            named(&[("reads", "Beta.value"), ("uses_type", "Beta")])
+        );
+        assert_eq!(
+            references_from(&kg, "app/sdist.py"),
+            named(&[("calls", "sdist.files"), ("reads", "sdist")])
         );
     }
 
