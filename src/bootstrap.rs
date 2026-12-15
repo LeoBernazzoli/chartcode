@@ -1093,10 +1093,11 @@ fn package_entry_points<'a>(
     entry_points
 }
 
-/// Record the entry points one `package.json` declares: the main entry,
-/// from `exports` (its `.` subpath, or `exports` itself when it is a path
-/// or a conditions object), else `main`, else `src/index.ts`; then its
-/// subpath exports, such as `@trpc/server/observable`.
+/// Record the entry points one `package.json` declares, as the files
+/// they are built from (see [`package_source_file`]): the main entry, from
+/// `exports` (its `.` subpath, or `exports` itself when it is a path or a
+/// conditions object), else `main`, else `src/index`; then its subpath
+/// exports, such as `@trpc/server/observable`.
 fn add_package_entry_points(
     entry_points: &mut HashMap<String, String>,
     manifest: &serde_json::Value,
@@ -1106,14 +1107,7 @@ fn add_package_entry_points(
     let Some(name) = manifest.get("name").and_then(|n| n.as_str()) else {
         return;
     };
-    let in_package = |path: &str| {
-        let path = path.trim_start_matches("./");
-        normalize_code_path(&if package_dir.is_empty() {
-            path.to_string()
-        } else {
-            format!("{}/{}", package_dir, path)
-        })
-    };
+    let source_file = |path: &str| package_source_file(package_dir, path, all_files);
 
     let exports = manifest.get("exports");
     // Subpaths start with a dot; any other key is a condition of `.`.
@@ -1124,24 +1118,14 @@ fn add_package_entry_points(
         Some(subpaths) => subpaths.get("."),
         None => exports,
     };
-    let main_entry = main_export
-        .and_then(|entry| {
-            export_targets(entry)
-                .first()
-                .map(|target| target.to_string())
-        })
-        .or_else(|| {
-            manifest
-                .get("main")
-                .and_then(|m| m.as_str())
-                .map(String::from)
-        })
-        .unwrap_or_else(|| "src/index.ts".to_string());
-    let Some(main_file) = resolve_package_entry(
-        &in_package(&main_entry),
-        &in_package("src/index"),
-        all_files,
-    ) else {
+    let main_file = main_export
+        .map(export_targets)
+        .unwrap_or_default()
+        .into_iter()
+        .chain(manifest.get("main").and_then(|m| m.as_str()))
+        .chain(["src/index"])
+        .find_map(source_file);
+    let Some(main_file) = main_file else {
         return;
     };
     entry_points.insert(name.to_string(), main_file);
@@ -1150,11 +1134,7 @@ fn add_package_entry_points(
         if subpath == "." || subpath == "./package.json" {
             continue;
         }
-        let file = export_targets(entry)
-            .into_iter()
-            .map(in_package)
-            .find(|file| all_files.contains(file));
-        if let Some(file) = file {
+        if let Some(file) = export_targets(entry).into_iter().find_map(source_file) {
             let key = format!("{}/{}", name, subpath.trim_start_matches("./"));
             entry_points.insert(key, file);
         }
@@ -1187,27 +1167,75 @@ fn export_targets(entry: &serde_json::Value) -> Vec<&str> {
     }
 }
 
-/// Find a package's entry file in the project: `entry` itself, or, since
-/// it often names build output, the source file with the same stem or the
-/// package's `src/index`.
-fn resolve_package_entry(
-    entry: &str,
-    src_index: &str,
+/// Directories that a package is built into: what its `package.json`
+/// names there is built from the same path under `src/` or the package
+/// root.
+const BUILD_DIRS: [&str; 4] = ["dist", "build", "lib", "out"];
+
+/// Extensions of the files that a build writes, JavaScript and type
+/// declarations, each before the shorter ones it ends with.
+const BUILD_EXTENSIONS: [&str; 11] = [
+    ".d.ts", ".d.mts", ".d.cts", ".mjs", ".cjs", ".js", ".jsx", ".mts", ".cts", ".tsx", ".ts",
+];
+
+/// Endings of the indexed files that a module path without an extension
+/// names: a TypeScript or JavaScript file, or a directory's index file.
+const SOURCE_MODULE_ENDINGS: [&str; 8] = [
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    "/index.ts",
+    "/index.tsx",
+    "/index.js",
+    "/index.jsx",
+];
+
+/// The indexed file that `path`, which the `package.json` in `package_dir`
+/// names, stands for: the file itself, else the source file it is built
+/// from.
+///
+/// A build gives the file a JavaScript or declaration extension and
+/// mirrors the source directory, `src/` or the package root, in one of
+/// [`BUILD_DIRS`]: `dist/observable/index.mjs` and
+/// `dist/observable/index.d.mts` are built from `src/observable/index.ts`,
+/// and `dist/src/index.js` from `src/index.ts`. The path is tried without
+/// its extension, then under `src/`, then under the package root, each as
+/// a module file or a directory with an index file.
+fn package_source_file(
+    package_dir: &str,
+    path: &str,
     all_files: &HashSet<String>,
 ) -> Option<String> {
-    if all_files.contains(entry) {
-        return Some(entry.to_string());
+    let in_package = |path: &str| {
+        normalize_code_path(&if package_dir.is_empty() {
+            path.to_string()
+        } else {
+            format!("{package_dir}/{path}")
+        })
+    };
+    let path = path.trim_start_matches("./");
+    let file = in_package(path);
+    if all_files.contains(&file) {
+        return Some(file);
     }
-    let stem = entry
-        .trim_end_matches(".js")
-        .trim_end_matches(".cjs")
-        .trim_end_matches(".mjs")
-        .trim_end_matches(".ts")
-        .trim_end_matches(".tsx");
-    [".ts", ".tsx", ".js", "/index.ts", "/index.js"]
+    let stem = BUILD_EXTENSIONS
         .iter()
-        .flat_map(|ext| [format!("{}{}", stem, ext), format!("{}{}", src_index, ext)])
-        .map(|candidate| normalize_code_path(&candidate))
+        .find_map(|extension| path.strip_suffix(extension))
+        .unwrap_or(path);
+    let mut stems = vec![stem.to_string()];
+    if let Some((dir, built)) = stem.split_once('/')
+        && BUILD_DIRS.contains(&dir)
+    {
+        stems.extend([format!("src/{built}"), built.to_string()]);
+    }
+    stems
+        .iter()
+        .flat_map(|stem| {
+            SOURCE_MODULE_ENDINGS
+                .iter()
+                .map(move |ending| in_package(&format!("{stem}{ending}")))
+        })
         .find(|candidate| all_files.contains(candidate))
 }
 
@@ -2067,6 +2095,142 @@ mod tests {
             entry_points_of(manifest, "packages/ui", &files),
             [entry("@acme/ui", "packages/ui/src/button.tsx")]
         );
+    }
+
+    #[test]
+    fn test_package_source_file_maps_build_output_to_source() {
+        let files = file_set(&[
+            "packages/api/src/index.ts",
+            "packages/js/index.js",
+            "packages/server/src/adapters/express.ts",
+            "packages/server/src/index.ts",
+            "packages/server/src/observable/index.ts",
+            "packages/server/src/unstable-core-do-not-import.ts",
+            "packages/server/src/unstable-core-do-not-import/router.ts",
+            "packages/ui/lib/button.ts",
+            "packages/ui/src/button.ts",
+            "src/main.ts",
+        ]);
+        let source = |package_dir: &str, path: &str| package_source_file(package_dir, path, &files);
+        let server = |path: &str| source("packages/server", path);
+        // As tRPC builds its packages: `dist/` mirrors `src/`.
+        for path in [
+            "./dist/observable/index.mjs",
+            "./dist/observable/index.d.mts",
+            "./dist/observable/index.cjs",
+            "dist/observable/index.d.cts",
+        ] {
+            assert_eq!(
+                server(path).as_deref(),
+                Some("packages/server/src/observable/index.ts"),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            server("./dist/adapters/express.mjs").as_deref(),
+            Some("packages/server/src/adapters/express.ts")
+        );
+        // A module file before the directory with the same name.
+        assert_eq!(
+            server("./dist/unstable-core-do-not-import.mjs").as_deref(),
+            Some("packages/server/src/unstable-core-do-not-import.ts")
+        );
+        assert_eq!(server("./dist/missing.mjs"), None);
+        // Only a build directory stands for `src/`.
+        assert_eq!(server("./observable/index.mjs"), None);
+        // `dist/` mirrors the package root, as when the TypeScript build
+        // starts there.
+        assert_eq!(
+            source("packages/api", "./dist/src/index.js").as_deref(),
+            Some("packages/api/src/index.ts")
+        );
+        // A path among the sources: the file, or the TypeScript file that
+        // compiles to it in place.
+        assert_eq!(
+            source("packages/js", "./index.js").as_deref(),
+            Some("packages/js/index.js")
+        );
+        assert_eq!(
+            source("packages/ui", "./lib/button.js").as_deref(),
+            Some("packages/ui/lib/button.ts")
+        );
+        // A package at the project root.
+        assert_eq!(source("", "./dist/main.js").as_deref(), Some("src/main.ts"));
+    }
+
+    #[test]
+    fn test_package_entry_points_map_build_output_to_source() {
+        let files = file_set(&[
+            "packages/server/src/adapters/express.ts",
+            "packages/server/src/index.ts",
+            "packages/server/src/observable/index.ts",
+        ]);
+        // As tRPC's `@trpc/server` declares them.
+        let manifest = r#"{
+            "name": "@trpc/server",
+            "main": "./dist/index.cjs",
+            "exports": {
+                "./package.json": "./package.json",
+                ".": {
+                    "import": {"types": "./dist/index.d.mts", "default": "./dist/index.mjs"},
+                    "require": {"types": "./dist/index.d.cts", "default": "./dist/index.cjs"}
+                },
+                "./adapters/express": {
+                    "import": {
+                        "types": "./dist/adapters/express.d.mts",
+                        "default": "./dist/adapters/express.mjs"
+                    },
+                    "require": {
+                        "types": "./dist/adapters/express.d.cts",
+                        "default": "./dist/adapters/express.cjs"
+                    }
+                },
+                "./observable": {
+                    "import": {
+                        "types": "./dist/observable/index.d.mts",
+                        "default": "./dist/observable/index.mjs"
+                    },
+                    "require": {
+                        "types": "./dist/observable/index.d.cts",
+                        "default": "./dist/observable/index.cjs"
+                    }
+                },
+                "./http": {"import": {"types": "./dist/http.d.mts", "default": "./dist/http.mjs"}}
+            }
+        }"#;
+        let entry = |name: &str, file: &str| (name.to_string(), file.to_string());
+        assert_eq!(
+            entry_points_of(manifest, "packages/server", &files),
+            [
+                entry("@trpc/server", "packages/server/src/index.ts"),
+                entry(
+                    "@trpc/server/adapters/express",
+                    "packages/server/src/adapters/express.ts"
+                ),
+                entry(
+                    "@trpc/server/observable",
+                    "packages/server/src/observable/index.ts"
+                ),
+            ]
+        );
+        // Without `exports`, the main entry is the source of `main`, else
+        // `src/index`.
+        let files = file_set(&["packages/cli/src/cli.ts", "packages/cli/src/index.ts"]);
+        let entry_points = |manifest: &str| entry_points_of(manifest, "packages/cli", &files);
+        assert_eq!(
+            entry_points(r#"{"name": "cli", "main": "./dist/cli.js"}"#),
+            [entry("cli", "packages/cli/src/cli.ts")]
+        );
+        for manifest in [
+            r#"{"name": "cli", "main": "./dist/main.js"}"#,
+            r#"{"name": "cli"}"#,
+        ] {
+            assert_eq!(
+                entry_points(manifest),
+                [entry("cli", "packages/cli/src/index.ts")],
+                "{manifest}"
+            );
+        }
     }
 
     #[test]
