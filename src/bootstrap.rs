@@ -627,7 +627,10 @@ fn wildcard_import_targets(
 ) -> Vec<u64> {
     let first_line = import_text.lines().next().unwrap_or("");
     // Not JS/TS `import * as ns from '...'`: a namespace import, whose uses
-    // are resolved as ordinary references.
+    // are resolved as ordinary references. Nor `export * from '...'`: the
+    // re-export names none of the definitions it passes on, unlike a
+    // Python package's `__all__`, and the files that import it reach them
+    // one hop away.
     if !(first_line.starts_with("from ") && first_line.contains("import *")) {
         return Vec::new();
     }
@@ -1623,6 +1626,72 @@ class OwnerController {
             ["packages/app/src/main.ts"]
         );
         assert!(referencing_files(&kg, "shared", "packages/other/src/shared.ts").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_follows_re_exports() {
+        let dir = tempdir().unwrap();
+        // Two definitions of each name, so that only the re-export can
+        // pick the right one.
+        let link = "export function httpLink() {}\n";
+        let error = "export function formatError() {}\n";
+        let generate = "export function generateEntrypoints() {}\n";
+        let (barrel, main, script) = ("src/index.ts", "app/main.ts", "scripts/build.js");
+        write_files(
+            dir.path(),
+            &[
+                (
+                    barrel,
+                    "export * from './links';\nexport { formatError } from './errors';\n",
+                ),
+                ("src/links.ts", link),
+                ("src/errors.ts", error),
+                ("lib/links.ts", link),
+                ("lib/errors.ts", error),
+                (
+                    main,
+                    "import { httpLink, formatError } from '../src';\n\nhttpLink();\n",
+                ),
+                (
+                    "scripts/index.js",
+                    "export { generateEntrypoints } from './entrypoints';\n",
+                ),
+                ("scripts/entrypoints.js", generate),
+                ("tools/entrypoints.js", generate),
+                (
+                    script,
+                    "import { generateEntrypoints } from './index';\n\ngenerateEntrypoints();\n",
+                ),
+            ],
+        );
+
+        let mut kg = indexed_from_scratch(dir.path());
+
+        // The files that import a barrel reach what it re-exports, one hop
+        // away.
+        assert_eq!(referencing_files(&kg, "httpLink", "src/links.ts"), [main]);
+        assert!(referencing_files(&kg, "httpLink", "lib/links.ts").is_empty());
+        assert_eq!(
+            referencing_files(&kg, "generateEntrypoints", "scripts/entrypoints.js"),
+            [script, "scripts/index.js"]
+        );
+        assert!(referencing_files(&kg, "generateEntrypoints", "tools/entrypoints.js").is_empty());
+        // The barrel uses the names it lists, but `export *` names none.
+        assert_eq!(
+            referencing_files(&kg, "formatError", "src/errors.ts"),
+            [main, barrel]
+        );
+        assert!(referencing_files(&kg, "formatError", "lib/errors.ts").is_empty());
+
+        // Indexing a file again resolves its references the same way.
+        for file in [main, barrel] {
+            let source = std::fs::read_to_string(dir.path().join(file)).unwrap();
+            reindex_file(&mut kg, dir.path(), file, &source);
+        }
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
+        );
     }
 
     #[test]

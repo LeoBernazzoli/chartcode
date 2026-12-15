@@ -99,6 +99,7 @@ What the resolver handles:
 - Monorepo package imports: `import { TRPCError } from '@trpc/server'`
 - Re-exports one level deep (A imports B, which re-exports from C)
 - TypeScript export specifiers: `export { TRPCError }`
+- JavaScript and TypeScript re-exports: `export * from './links'`, `export { TRPCError } from './error'`
 
 ## Quickstart
 
