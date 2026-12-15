@@ -342,6 +342,9 @@ impl Project {
             if let Some(resolved) = resolve_import(&module_name, file, &self.files) {
                 imported_files.extend(imported_submodules(imp, &resolved, &self.files));
                 imported_files.insert(resolved);
+            } else {
+                let submodules = namespace_package_submodules(imp, &module_name, file, &self.files);
+                imported_files.extend(submodules);
             }
         }
         imported_files
@@ -644,10 +647,6 @@ fn imported_submodules(
     package_file: &str,
     all_files: &HashSet<String>,
 ) -> Vec<String> {
-    let first_line = import_text.lines().next().unwrap_or("");
-    if !first_line.contains(" import ") || first_line.starts_with("import ") {
-        return Vec::new();
-    }
     let is_package_index = ["__init__.py", "index.ts", "index.js"]
         .iter()
         .any(|index| package_file.ends_with(index));
@@ -658,25 +657,63 @@ fn imported_submodules(
         .parent()
         .map(|dir| normalize_code_path(&dir.to_string_lossy()))
         .unwrap_or_default();
+    imported_module_names(import_text)
+        .into_iter()
+        .filter_map(|name| resolve_relative_import(&format!(".{name}"), &package_dir, all_files))
+        .collect()
+}
 
+/// Submodules named in a Python `from . import a, b`, `from .. import a`
+/// or `from .sub import a` in `file` when the package, `module_name`,
+/// resolved to no file: it can be a namespace package, a directory without
+/// `__init__.py`. In the distutils that setuptools vendors, `from . import
+/// base` in `compilers/C/unix.py` imports `compilers/C/base.py`.
+///
+/// Each name is looked up as the relative module it is, such as `.a`,
+/// `..a` or `.sub.a`, which names one place.
+fn namespace_package_submodules(
+    import_text: &str,
+    module_name: &str,
+    file: &str,
+    all_files: &HashSet<String>,
+) -> Vec<String> {
+    if !file.ends_with(".py") || !module_name.starts_with('.') {
+        return Vec::new();
+    }
+    let current_dir = Path::new(file)
+        .parent()
+        .map(|dir| normalize_code_path(&dir.to_string_lossy()))
+        .unwrap_or_default();
+    // `.` and `..` already end with the dot before a name, `.sub` does not.
+    let separator = if module_name.ends_with('.') { "" } else { "." };
+    imported_module_names(import_text)
+        .into_iter()
+        .filter_map(|name| {
+            let submodule = format!("{module_name}{separator}{name}");
+            resolve_relative_import(&submodule, &current_dir, all_files)
+        })
+        .collect()
+}
+
+/// The names in a `from package import a, b` statement that can be
+/// modules: those that start with a lowercase letter, since capitalized
+/// names are classes. Only the first line of the statement is read.
+fn imported_module_names(import_text: &str) -> Vec<&str> {
+    let first_line = import_text.lines().next().unwrap_or("");
+    if !first_line.contains(" import ") || first_line.starts_with("import ") {
+        return Vec::new();
+    }
     let names = first_line.split(" import ").last().unwrap_or("");
     names
         .split(',')
-        .filter_map(|part| {
-            let name = part
-                .split_whitespace()
+        .map(|part| {
+            part.split_whitespace()
                 .next()
                 .unwrap_or("")
                 .trim_matches('(')
-                .trim();
-            // Lowercase names are modules; capitalized ones are classes.
-            let is_module = name.chars().next().is_some_and(|c| c.is_lowercase());
-            if is_module {
-                resolve_relative_import(&format!(".{name}"), &package_dir, all_files)
-            } else {
-                None
-            }
+                .trim()
         })
+        .filter(|name| name.chars().next().is_some_and(|c| c.is_lowercase()))
         .collect()
 }
 
@@ -1436,6 +1473,51 @@ mod tests {
     }
 
     #[test]
+    fn test_namespace_package_submodules_are_looked_for_where_the_import_says() {
+        // No `__init__.py`: each directory is a namespace package, as in
+        // setuptools' `distutils/compilers`.
+        let files = file_set(&[
+            "ccompiler.py",
+            "compilers/C/base.py",
+            "compilers/C/tests/test_unix.py",
+            "compilers/C/unix.py",
+            "compilers/errors.py",
+            "compilers/platform/macos.py",
+            "errors.py",
+        ]);
+        let submodules = |import: &str, file: &str| {
+            let module = extract_module_from_import(import);
+            namespace_package_submodules(import, &module, file, &files)
+        };
+        let test_unix = "compilers/C/tests/test_unix.py";
+        assert_eq!(
+            submodules("from . import base", "compilers/C/unix.py"),
+            ["compilers/C/base.py"]
+        );
+        assert_eq!(
+            submodules("from .. import base, unix", test_unix),
+            ["compilers/C/base.py", "compilers/C/unix.py"]
+        );
+        assert_eq!(
+            submodules("from ... import errors", test_unix),
+            ["compilers/errors.py"]
+        );
+        assert_eq!(
+            submodules("from ..platform import macos", "compilers/C/unix.py"),
+            ["compilers/platform/macos.py"]
+        );
+        assert_eq!(
+            submodules("from .compilers.C import base", "ccompiler.py"),
+            ["compilers/C/base.py"]
+        );
+        // No `compilers/C/errors.py`: the files elsewhere are other modules.
+        assert!(submodules("from . import errors", "compilers/C/unix.py").is_empty());
+        // Only relative Python imports name a namespace package.
+        assert!(submodules("from compilers.C import base", "ccompiler.py").is_empty());
+        assert!(submodules("import { base } from './compilers/C'", "ccompiler.ts").is_empty());
+    }
+
+    #[test]
     fn test_entity_lookup_keys_include_short_name_once() {
         assert_eq!(entity_lookup_keys("Node"), vec!["Node".to_string()]);
         assert_eq!(
@@ -1800,6 +1882,34 @@ class OwnerController {
         assert!(referencing_files(&kg, "Console", "lib/console.py").is_empty());
         // diagnose.py imports no `run`.
         assert!(referencing_files(&kg, "run", "commands/inspect.py").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_finds_submodules_of_namespace_packages() {
+        let dir = tempdir().unwrap();
+        // As in setuptools' `distutils/compilers`, whose directories have
+        // no `__init__.py`. Two `Compiler` classes, so that only the import
+        // can pick one.
+        let compiler = "class Compiler:\n    pass\n";
+        write_files(
+            dir.path(),
+            &[
+                ("compilers/C/base.py", compiler),
+                ("legacy/base.py", compiler),
+                (
+                    "compilers/C/unix.py",
+                    "from . import base\n\n\nclass UnixCompiler(base.Compiler):\n    pass\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            referencing_files(&kg, "Compiler", "compilers/C/base.py"),
+            ["compilers/C/unix.py"]
+        );
+        assert!(referencing_files(&kg, "Compiler", "legacy/base.py").is_empty());
     }
 
     #[test]
