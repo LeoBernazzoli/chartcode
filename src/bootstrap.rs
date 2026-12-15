@@ -228,11 +228,19 @@ fn index_code(kg: &mut KnowledgeGraph, base_dir: &Path) -> (usize, usize) {
 
     // Pass 1: every definition, so that references can point anywhere.
     let defs = add_definitions(kg, &parsed_files);
-    let project = Project {
+    let mut project = Project {
         files,
         packages,
         defs,
+        re_exports: HashMap::new(),
     };
+    project.record_re_exports(parsed_files.iter().flat_map(|parsed_file| {
+        let file = parsed_file.path.as_str();
+        parsed_file
+            .imports
+            .iter()
+            .map(move |statement| (file, statement.as_str()))
+    }));
 
     // Pass 2: resolve references, from the closest scope outwards.
     let import_map = build_import_map(&parsed_files, &project);
@@ -301,12 +309,35 @@ struct Project {
     /// Entry files of the JavaScript/TypeScript packages, by package name.
     packages: HashMap<String, String>,
     defs: Definitions,
+    /// The re-exports of each JavaScript and TypeScript file that has
+    /// some, in the order of its statements.
+    re_exports: HashMap<String, Vec<ReExport>>,
+}
+
+/// A JavaScript or TypeScript re-export, such as `export * from './links'`:
+/// the files its module resolves to, in path order, and the names it
+/// passes on from them.
+#[derive(Debug)]
+struct ReExport {
+    modules: Vec<String>,
+    names: ReExported,
+}
+
+/// The names a JavaScript or TypeScript re-export passes on.
+#[derive(Debug, PartialEq)]
+enum ReExported {
+    /// `export * from './m'`: every name the module exports, except its
+    /// default export.
+    All,
+    /// `export { a, b as c } from './m'`: the names it lists, each as
+    /// `(name exported, name in the module)`: `(a, a)` and `(c, b)`.
+    Named(Vec<(String, String)>),
 }
 
 impl Project {
     /// The project as the graph records it: its source files, the
-    /// packages they belong to (read from `base_dir`) and its definitions,
-    /// with those of `file` in `file_ids` order.
+    /// packages they belong to (read from `base_dir`), its definitions,
+    /// with those of `file` in `file_ids` order, and its re-exports.
     fn from_graph(kg: &KnowledgeGraph, base_dir: &Path, file: &str, file_ids: &[NodeId]) -> Self {
         // In the order `init` added them, which decides between two
         // packages with the same name, as it does for `init`.
@@ -321,10 +352,159 @@ impl Project {
             .collect();
         let files: HashSet<String> = file_order.iter().map(|path| path.to_string()).collect();
         let packages = package_entry_points(base_dir, file_order, &files);
-        Project {
+        let mut project = Project {
             files,
             packages,
             defs: Definitions::from_graph(kg, file, file_ids),
+            re_exports: HashMap::new(),
+        };
+        // In the order `init` added them, as for the files.
+        let mut import_nodes = kg.nodes_by_type("Import");
+        import_nodes.sort_unstable_by_key(|node| node.id);
+        project.record_re_exports(import_nodes.iter().filter_map(|node| match &node.source {
+            Source::CodeAnalysis { file } => Some((file.as_str(), node.name.as_str())),
+            _ => None,
+        }));
+        project
+    }
+
+    /// Record the JavaScript and TypeScript re-exports among the import
+    /// statements of the project, given as `(file, statement)` pairs.
+    fn record_re_exports<'a>(&mut self, statements: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        for (file, statement) in statements {
+            let Some(names) = re_exported_names(statement) else {
+                continue;
+            };
+            if !matches!(
+                treesitter::language_of(file),
+                Some(treesitter::LangStyle::TypeScript | treesitter::LangStyle::JavaScript)
+            ) {
+                continue;
+            }
+            let mut modules: Vec<String> = self
+                .resolve_imports(file, &[statement.to_string()])
+                .into_iter()
+                .collect();
+            modules.sort_unstable();
+            self.re_exports
+                .entry(file.to_string())
+                .or_default()
+                .push(ReExport { modules, names });
+        }
+    }
+
+    /// For each name that the JavaScript or TypeScript `file` imports or
+    /// re-exports by name from a module with re-exports, the definitions
+    /// of one of `kinds` that the module exports under that name (see
+    /// [`Project::exported_definitions`]), in index order.
+    ///
+    /// `import { httpLink } from '@trpc/client'` reaches the `httpLink` of
+    /// `links/httpLink.ts`: the package's `index.ts` has `export * from
+    /// './links'`, and `links.ts` has `export * from './links/httpLink'`.
+    /// Each name is the one the statement takes from the module: `import
+    /// { a as b }` gives `a`, which the import itself names, not `b`.
+    fn imported_through_re_exports(
+        &self,
+        file: &str,
+        statements: &[String],
+        kinds: &[&str],
+    ) -> HashMap<String, Vec<usize>> {
+        let mut imported: HashMap<String, Vec<usize>> = HashMap::new();
+        for statement in statements {
+            let names = js_named_bindings(statement);
+            if names.is_empty() {
+                continue;
+            }
+            let mut barrels: Vec<String> = self
+                .resolve_imports(file, std::slice::from_ref(statement))
+                .into_iter()
+                .filter(|module| self.re_exports.contains_key(module))
+                .collect();
+            barrels.sort_unstable();
+            for (name, _) in names {
+                let mut visited = HashSet::new();
+                let mut found = Vec::new();
+                for barrel in &barrels {
+                    self.exported_definitions(barrel, &name, kinds, &mut visited, &mut found);
+                }
+                if !found.is_empty() {
+                    imported.entry(name).or_default().extend(found);
+                }
+            }
+        }
+        for definitions in imported.values_mut() {
+            definitions.sort_unstable();
+            definitions.dedup();
+        }
+        imported
+    }
+
+    /// Add to `found` the definitions of one of `kinds` that the
+    /// JavaScript or TypeScript module `file` exports as `name`, following
+    /// its re-exports to the modules that define the name.
+    ///
+    /// As in the language, a re-export that lists the name, such as
+    /// `export { a as name } from './a'`, comes first, then a definition in
+    /// the module itself, then the `export * from` statements, which pass
+    /// on every name but `default`. The module's imports are not followed:
+    /// `import { a } from './a'` only makes `a` visible in the module.
+    /// `visited` holds the modules and names already looked up, so that a
+    /// cycle of re-exports ends.
+    fn exported_definitions(
+        &self,
+        file: &str,
+        name: &str,
+        kinds: &[&str],
+        visited: &mut HashSet<(String, String)>,
+        found: &mut Vec<usize>,
+    ) {
+        if !visited.insert((file.to_string(), name.to_string())) {
+            return;
+        }
+        let re_exports = self
+            .re_exports
+            .get(file)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let listed = re_exports
+            .iter()
+            .find_map(|re_export| match &re_export.names {
+                ReExported::Named(names) => names
+                    .iter()
+                    .find(|(exported, _)| exported == name)
+                    .map(|(_, original)| (&re_export.modules, original)),
+                ReExported::All => None,
+            });
+        if let Some((modules, original)) = listed {
+            for module in modules {
+                self.exported_definitions(module, original, kinds, visited, found);
+            }
+            return;
+        }
+        let defined_here = self
+            .defs
+            .by_lookup
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&idx| {
+                let entity = &self.defs.entities[idx];
+                entity.file == file
+                    && entity.name == name
+                    && kinds.contains(&entity.node_type.as_str())
+            });
+        let found_before = found.len();
+        found.extend(defined_here);
+        if found.len() > found_before || name == "default" {
+            return;
+        }
+        for re_export in re_exports {
+            if re_export.names == ReExported::All {
+                for module in &re_export.modules {
+                    self.exported_definitions(module, name, kinds, visited, found);
+                }
+            }
         }
     }
 
@@ -366,6 +546,12 @@ impl Project {
         // The names an import makes visible are those a type use can name:
         // in Python, classes, functions and module-level constants.
         let imported_kinds = treesitter::RefType::UsesType.target_kinds(language);
+        let re_exported = match language {
+            treesitter::LangStyle::TypeScript | treesitter::LangStyle::JavaScript => {
+                self.imported_through_re_exports(file, &parsed_file.imports, imported_kinds)
+            }
+            _ => HashMap::new(),
+        };
         for imp in &parsed_file.imports {
             let targets = wildcard_import_targets(
                 imp,
@@ -380,11 +566,21 @@ impl Project {
             }
         }
         for reference in &parsed_file.references {
+            // Re-exports pass on what a module defines at the top level,
+            // which a call `f()` or a type use names, but not a member
+            // access `x.f`.
+            let re_exported = match reference.ref_type {
+                treesitter::RefType::Calls | treesitter::RefType::UsesType => {
+                    re_exported.get(&reference.target_name).map(Vec::as_slice)
+                }
+                _ => None,
+            };
             let target = resolve_reference(
                 &reference.target_name,
                 reference.ref_type.target_kinds(language),
                 file,
                 imports,
+                re_exported,
                 transitive,
                 &self.defs,
             );
@@ -579,7 +775,10 @@ fn add_reference_edge(kg: &mut KnowledgeGraph, from: u64, to: u64, relation: &st
 /// outwards (inspired by GitNexus):
 ///
 /// 1. the referencing file itself;
-/// 2. files it imports, then files those re-export from (one hop);
+/// 2. files it imports; then `re_exported`, the definitions that a
+///    JavaScript or TypeScript name imported from a barrel reaches through
+///    its chain of re-exports (see [`Project::imported_through_re_exports`]);
+///    then the files that the imported files import (one hop);
 /// 3. the whole project, only if the name has 4+ characters and exactly
 ///    one definition there, of whatever kind.
 ///
@@ -591,10 +790,17 @@ fn resolve_reference(
     kinds: &[&str],
     file: &str,
     imports: Option<&HashSet<String>>,
+    re_exported: Option<&[usize]>,
     transitive_imports: Option<&HashSet<String>>,
     defs: &Definitions,
 ) -> Option<usize> {
-    let candidates = defs.by_lookup.get(target_name)?;
+    // A re-export can rename: `export { AnyRouter as AnyTRPCRouter }`
+    // passes on a definition that is not named like the reference.
+    let candidates = defs
+        .by_lookup
+        .get(target_name)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let defined_in = |files: Option<&HashSet<String>>| {
         let files = files?;
         defs.find(candidates, kinds, |candidate_file| {
@@ -603,6 +809,7 @@ fn resolve_reference(
     };
     defs.find(candidates, kinds, |candidate_file| candidate_file == file)
         .or_else(|| defined_in(imports))
+        .or_else(|| defs.find(re_exported?, kinds, |_| true))
         .or_else(|| defined_in(transitive_imports))
         .or_else(|| {
             if target_name.len() >= 4 {
@@ -912,6 +1119,117 @@ fn js_module_source(import_text: &str) -> Option<String> {
         .strip_prefix(quote)?
         .strip_suffix(quote)
         .map(String::from)
+}
+
+/// What a JavaScript or TypeScript re-export passes on, or `None` if
+/// `statement` is not one. `export * as ns from './m'` gives `None` too:
+/// it passes on a namespace object, not a definition, and the module's
+/// definitions are named as its members, `ns.f`.
+fn re_exported_names(statement: &str) -> Option<ReExported> {
+    // Most statements are imports: tell them apart before parsing.
+    if !statement.starts_with("export") {
+        return None;
+    }
+    js_module_source(statement)?;
+    let code = without_js_comments(statement);
+    let rest = code.trim_start().strip_prefix("export")?.trim_start();
+    // TypeScript's `export type { T } from` and `export type * from`.
+    let rest = match rest.strip_prefix("type") {
+        Some(after) if after.starts_with(|c: char| c.is_whitespace() || c == '{' || c == '*') => {
+            after.trim_start()
+        }
+        _ => rest,
+    };
+    if let Some(after_star) = rest.strip_prefix('*') {
+        return after_star
+            .trim_start()
+            .starts_with("from")
+            .then_some(ReExported::All);
+    }
+    rest.starts_with('{').then(|| {
+        let names = js_named_bindings(statement).into_iter();
+        ReExported::Named(
+            names
+                .map(|(original, exported)| (exported, original))
+                .collect(),
+        )
+    })
+}
+
+/// The bindings that a JavaScript or TypeScript import or re-export lists
+/// between braces, each as `(name in the module, name in the file)`:
+/// `import { a, type B, c as d } from './m'` and `export { a, type B, c
+/// as d } from './m'` give `(a, a)`, `(B, B)` and `(c, d)`. Comments are
+/// left out. A default or namespace import (`import m from './m'`,
+/// `import * as m from './m'`) lists none.
+fn js_named_bindings(statement: &str) -> Vec<(String, String)> {
+    let code = without_js_comments(statement);
+    // Braces after the module list no bindings: `with { type: 'json' }`.
+    let before_module = &code[..code.find(['\'', '"']).unwrap_or(code.len())];
+    let Some((_, list)) = before_module.split_once('{') else {
+        return Vec::new();
+    };
+    let Some((list, _)) = list.split_once('}') else {
+        return Vec::new();
+    };
+    list.split(',')
+        .filter_map(|binding| {
+            let words: Vec<&str> = binding.split_whitespace().collect();
+            let words = match words.as_slice() {
+                // `type T`, but not a binding named `type`: `type as t`.
+                ["type", next, ..] if *next != "as" => &words[1..],
+                _ => &words[..],
+            };
+            match words {
+                [name] => Some((name.to_string(), name.to_string())),
+                [name, "as", alias] => Some((name.to_string(), alias.to_string())),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// JavaScript or TypeScript `code` without its `//` and `/* */`
+/// comments. A comment inside a string literal is not one.
+fn without_js_comments(code: &str) -> String {
+    let mut kept = String::with_capacity(code.len());
+    let mut chars = code.chars().peekable();
+    let mut quote = None;
+    while let Some(c) = chars.next() {
+        if let Some(open) = quote {
+            kept.push(c);
+            if c == '\\' {
+                kept.extend(chars.next());
+            } else if c == open {
+                quote = None;
+            }
+            continue;
+        }
+        match (c, chars.peek()) {
+            ('/', Some('/')) => {
+                // Up to the end of the line, which is kept.
+                while chars.next_if(|&next| next != '\n').is_some() {}
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut previous = None;
+                for next in chars.by_ref() {
+                    if previous == Some('*') && next == '/' {
+                        break;
+                    }
+                    previous = Some(next);
+                }
+                kept.push(' ');
+            }
+            _ => {
+                if matches!(c, '\'' | '"' | '`') {
+                    quote = Some(c);
+                }
+                kept.push(c);
+            }
+        }
+    }
+    kept
 }
 
 /// The top-level modules of the Python standard library: the public names
@@ -1239,6 +1557,79 @@ mod tests {
         ];
         for (import, module) in cases {
             assert_eq!(extract_module_from_import(import), module, "{import}");
+        }
+    }
+
+    /// `pairs` as owned `(String, String)` pairs.
+    fn name_pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_js_named_bindings() {
+        let cases: [(&str, &[(&str, &str)]); 9] = [
+            (
+                "import { a, b as c } from './m';",
+                &[("a", "a"), ("b", "c")],
+            ),
+            ("import type { T } from './t';\n", &[("T", "T")]),
+            (
+                "import Default, { type Shape, type Base as B } from './m'",
+                &[("Shape", "Shape"), ("Base", "B")],
+            ),
+            // A binding named `type`, and a trailing comma.
+            ("import { type as kind, } from './m'", &[("type", "kind")]),
+            (
+                // Comments, also with braces, as tRPC writes them.
+                "export {\n  /**\n   * @deprecated use {@link lazy} instead\n   */\n  lazy as experimental_lazy, // old name\n  type AnyRouter as AnyTRPCRouter,\n} from '../../unstable-core-do-not-import';",
+                &[
+                    ("lazy", "experimental_lazy"),
+                    ("AnyRouter", "AnyTRPCRouter"),
+                ],
+            ),
+            ("import * as ns from './m'", &[]),
+            ("import Default from './m'", &[]),
+            ("import data from './data.json' with { type: 'json' }", &[]),
+            ("export * from './links';", &[]),
+        ];
+        for (statement, bindings) in cases {
+            assert_eq!(
+                js_named_bindings(statement),
+                name_pairs(bindings),
+                "{statement}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_re_exported_names() {
+        let named = |pairs: &[(&str, &str)]| Some(ReExported::Named(name_pairs(pairs)));
+        let cases = [
+            ("export * from './links';", Some(ReExported::All)),
+            ("export type * from './types';", Some(ReExported::All)),
+            // A namespace is not a definition.
+            ("export * as http from './http';", None),
+            (
+                "export { alpha, beta as gamma } from './greek';",
+                named(&[("alpha", "alpha"), ("gamma", "beta")]),
+            ),
+            (
+                "export type { Shape } from \"./types\";",
+                named(&[("Shape", "Shape")]),
+            ),
+            (
+                "export {\n  /** {@link x} */\n  createFlatProxy as createTRPCFlatProxy,\n} from './proxy';",
+                named(&[("createTRPCFlatProxy", "createFlatProxy")]),
+            ),
+            // Not re-exports.
+            ("export { local };", None),
+            ("import { a } from './a';", None),
+        ];
+        for (statement, names) in cases {
+            assert_eq!(re_exported_names(statement), names, "{statement}");
         }
     }
 
