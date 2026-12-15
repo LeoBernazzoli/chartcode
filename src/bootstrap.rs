@@ -645,14 +645,26 @@ impl Definitions {
     /// scope. Within a scope, the kind that comes first in `kinds` wins.
     fn in_scope(&self, name: &str, kinds: &[&str], file: &str, scope: FileScope) -> Option<usize> {
         let candidates = self.by_lookup.get(name)?;
+        self.find(candidates, kinds, |candidate| candidate.file == file)
+            .or_else(|| self.beyond_file(name, candidates, kinds, scope))
+    }
+
+    /// The definition that `name` names outside the referencing file:
+    /// steps 2 and 3 of [`Self::in_scope`], among `candidates`.
+    fn beyond_file(
+        &self,
+        name: &str,
+        candidates: &[usize],
+        kinds: &[&str],
+        scope: FileScope,
+    ) -> Option<usize> {
         let defined_in = |files: Option<&HashSet<String>>| {
             let files = files?;
             self.find(candidates, kinds, |candidate| {
                 files.contains(&candidate.file)
             })
         };
-        self.find(candidates, kinds, |candidate| candidate.file == file)
-            .or_else(|| defined_in(scope.imports))
+        defined_in(scope.imports)
             .or_else(|| defined_in(scope.transitive))
             .or_else(|| {
                 if name.len() >= 4 {
@@ -684,6 +696,9 @@ impl Definitions {
     /// The class is looked up in `file`, and the bases of each class in the
     /// module that defines it, which can be another one (see
     /// [`Self::in_scope`]), by their last name: `Base` for `module.Base`.
+    /// A base that a module qualifies, such as `unix.Compiler`, is a class
+    /// of another module, so it is not looked for in the module itself,
+    /// which can define a class of that name: `class Compiler(unix.Compiler)`.
     /// Two classes of one module with the same name share their bases, as
     /// they share their members.
     /// A class that comes back is left out, such as `orig.sdist` in `class
@@ -709,9 +724,13 @@ impl Definitions {
             let bases: Vec<usize> = self
                 .bases_of(entity)
                 .into_iter()
-                .filter_map(|base| {
-                    let name = base.rsplit('.').next().unwrap_or(base);
-                    self.in_scope(name, CLASS_KINDS, &entity.file, scope)
+                .filter_map(|base| match base.rsplit_once('.') {
+                    Some((qualifier, name)) if names_a_module(qualifier) => {
+                        let candidates = self.by_lookup.get(name)?;
+                        self.beyond_file(name, candidates, CLASS_KINDS, scope)
+                    }
+                    Some((_, name)) => self.in_scope(name, CLASS_KINDS, &entity.file, scope),
+                    None => self.in_scope(base, CLASS_KINDS, &entity.file, scope),
                 })
                 .collect();
             pending.extend(bases.into_iter().rev());
@@ -743,6 +762,15 @@ impl Definitions {
 
 /// The kinds of definition that a class is indexed as.
 const CLASS_KINDS: &[&str] = &["Struct"];
+
+/// Whether a Python qualifier, such as `unix` in `unix.Compiler`, names a
+/// module rather than a class: its first name starts with a lowercase
+/// letter, after any underscores, as Python modules do.
+fn names_a_module(qualifier: &str) -> bool {
+    qualifier
+        .trim_start_matches('_')
+        .starts_with(|c: char| c.is_lowercase())
+}
 
 /// Add every parsed entity as a node. Imports become nodes too, but are not
 /// candidates for reference resolution.
@@ -2758,6 +2786,65 @@ class Auditable:
             without_ids(&kg),
             without_ids(&indexed_from_scratch(dir.path()))
         );
+    }
+
+    #[test]
+    fn test_bootstrap_finds_a_module_qualified_python_base_in_its_module() {
+        let dir = tempdir().unwrap();
+        // Each module defines a `Compiler` that derives from the one of the
+        // module it names, as setuptools' compilers do. Cygwin.py also has
+        // a function `warn`, which a lookup by name would find first.
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "app/compilers/base.py",
+                    "\
+class Compiler:
+    def warn(self, message):
+        pass
+
+    def compile(self):
+        pass
+",
+                ),
+                (
+                    "app/compilers/unix.py",
+                    "\
+from . import base
+
+
+class Compiler(base.Compiler):
+    def compile(self):
+        pass
+",
+                ),
+                (
+                    "app/compilers/cygwin.py",
+                    "\
+from . import unix
+
+
+def warn(message):
+    pass
+
+
+class Compiler(unix.Compiler):
+    def link(self):
+        self.warn(\"cygwin\")
+        self.compile()
+",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // `warn` is base.py's, and `compile` unix.py's, which overrides it.
+        let cygwin = "app/compilers/cygwin.py".to_string();
+        assert!(referencing_files(&kg, "warn", "app/compilers/base.py").contains(&cygwin));
+        assert!(referencing_files(&kg, "compile", "app/compilers/unix.py").contains(&cygwin));
+        assert!(!referencing_files(&kg, "compile", "app/compilers/base.py").contains(&cygwin));
     }
 
     #[test]
