@@ -348,8 +348,9 @@ impl Project {
     }
 
     /// Add the reference edges of a parsed file, from its file node: to the
-    /// public definitions of the modules it imports with `*`, and to the
-    /// definition each reference resolves to (see [`resolve_reference`]).
+    /// public module-level definitions of the modules it imports with `*`,
+    /// and to the definition each reference resolves to (see
+    /// [`resolve_reference`]).
     fn add_reference_edges(
         &self,
         kg: &mut KnowledgeGraph,
@@ -359,16 +360,29 @@ impl Project {
         transitive: Option<&HashSet<String>>,
     ) {
         let file = parsed_file.path.as_str();
+        let Some(language) = treesitter::language_of(file) else {
+            return;
+        };
+        // The names an import makes visible are those a type use can name:
+        // in Python, classes, functions and module-level constants.
+        let imported_kinds = treesitter::RefType::UsesType.target_kinds(language);
         for imp in &parsed_file.imports {
-            for target_id in
-                wildcard_import_targets(imp, file, &self.packages, &self.files, &self.defs)
-            {
+            let targets = wildcard_import_targets(
+                imp,
+                file,
+                imported_kinds,
+                &self.packages,
+                &self.files,
+                &self.defs,
+            );
+            for target_id in targets {
                 add_reference_edge(kg, file_node_id, target_id, "uses_type", file);
             }
         }
         for reference in &parsed_file.references {
             let target = resolve_reference(
                 &reference.target_name,
+                reference.ref_type.target_kinds(language),
                 file,
                 imports,
                 transitive,
@@ -438,26 +452,41 @@ impl Definitions {
         }
     }
 
-    /// First of `candidates` defined in a file that `in_scope` accepts.
-    fn find(&self, candidates: &[usize], in_scope: impl Fn(&str) -> bool) -> Option<usize> {
-        candidates.iter().copied().find(|&idx| {
-            let entity = &self.entities[idx];
-            entity.node_type != "File" && entity.node_type != "Import" && in_scope(&entity.file)
-        })
+    /// Where the kind of definition `idx` comes in `kinds`, if it is one
+    /// of them.
+    fn kind_rank(&self, idx: usize, kinds: &[&str]) -> Option<usize> {
+        let node_type = self.entities[idx].node_type.as_str();
+        kinds.iter().position(|kind| *kind == node_type)
     }
 
-    /// The first of `candidates`, if they are all the same definition: the
-    /// name is defined exactly once in the project.
-    fn unique(&self, candidates: &[usize]) -> Option<usize> {
-        let mut definitions = candidates.iter().copied().filter(|&idx| {
-            let entity = &self.entities[idx];
-            entity.node_type != "File" && entity.node_type != "Import"
-        });
-        let first = definitions.next()?;
+    /// The one of `candidates`, defined in a file that `in_scope` accepts,
+    /// whose kind comes first in `kinds`; the first of them if several
+    /// have that kind.
+    fn find(
+        &self,
+        candidates: &[usize],
+        kinds: &[&str],
+        in_scope: impl Fn(&str) -> bool,
+    ) -> Option<usize> {
+        candidates
+            .iter()
+            .copied()
+            .filter(|&idx| in_scope(&self.entities[idx].file))
+            .filter_map(|idx| Some((self.kind_rank(idx, kinds)?, idx)))
+            .min_by_key(|&(rank, _)| rank)
+            .map(|(_, idx)| idx)
+    }
+
+    /// The first of `candidates`, if they are all the same definition and
+    /// it is of one of `kinds`: the name is defined exactly once in the
+    /// project, as something the reference can name. Definitions of other
+    /// kinds count too: a name that the project gives to several things is
+    /// a common name, which libraries are likely to use as well.
+    fn unique(&self, candidates: &[usize], kinds: &[&str]) -> Option<usize> {
+        let first = *candidates.first()?;
         let id = self.entities[first].id;
-        definitions
-            .all(|idx| self.entities[idx].id == id)
-            .then_some(first)
+        let defined_once = candidates.iter().all(|&idx| self.entities[idx].id == id);
+        (defined_once && self.kind_rank(first, kinds).is_some()).then_some(first)
     }
 }
 
@@ -552,9 +581,14 @@ fn add_reference_edge(kg: &mut KnowledgeGraph, from: u64, to: u64, relation: &st
 /// 1. the referencing file itself;
 /// 2. files it imports, then files those re-export from (one hop);
 /// 3. the whole project, only if the name has 4+ characters and exactly
-///    one definition.
+///    one definition there, of whatever kind.
+///
+/// Only definitions of one of `kinds`, the kinds the reference can name
+/// (see [`treesitter::RefType::target_kinds`]), are candidates, in every
+/// scope. Within a scope, the kind that comes first in `kinds` wins.
 fn resolve_reference(
     target_name: &str,
+    kinds: &[&str],
     file: &str,
     imports: Option<&HashSet<String>>,
     transitive_imports: Option<&HashSet<String>>,
@@ -563,14 +597,16 @@ fn resolve_reference(
     let candidates = defs.by_lookup.get(target_name)?;
     let defined_in = |files: Option<&HashSet<String>>| {
         let files = files?;
-        defs.find(candidates, |candidate_file| files.contains(candidate_file))
+        defs.find(candidates, kinds, |candidate_file| {
+            files.contains(candidate_file)
+        })
     };
-    defs.find(candidates, |candidate_file| candidate_file == file)
+    defs.find(candidates, kinds, |candidate_file| candidate_file == file)
         .or_else(|| defined_in(imports))
         .or_else(|| defined_in(transitive_imports))
         .or_else(|| {
             if target_name.len() >= 4 {
-                defs.unique(candidates)
+                defs.unique(candidates, kinds)
             } else {
                 None
             }
@@ -578,10 +614,13 @@ fn resolve_reference(
 }
 
 /// Definitions that a Python `from module import *` makes visible in a
-/// file: the public (not `_`-prefixed) definitions of the imported file.
+/// file: the public (not `_`-prefixed) definitions of the imported file
+/// that are of one of `kinds`. Not methods or class attributes, which are
+/// reached through their class.
 fn wildcard_import_targets(
     import_text: &str,
     file: &str,
+    kinds: &[&str],
     package_map: &HashMap<String, String>,
     all_files: &HashSet<String>,
     defs: &Definitions,
@@ -606,9 +645,7 @@ fn wildcard_import_targets(
         .flatten()
         .map(|&idx| &defs.entities[idx])
         .filter(|entity| {
-            entity.node_type != "File"
-                && entity.node_type != "Import"
-                && !entity.name.starts_with('_')
+            kinds.contains(&entity.node_type.as_str()) && !entity.name.starts_with('_')
         })
         .map(|entity| entity.id)
         .collect()
@@ -2174,5 +2211,414 @@ namespace Demo
             [from_user("reads"), from_user("writes")]
         );
         assert_eq!(references_to_entity(&kg, "Compute"), [from_user("calls")]);
+    }
+
+    #[test]
+    fn test_bootstrap_links_uses_of_records_and_structs() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("Point.java", "record Point(int x, int y) {}\n"),
+                (
+                    "Plot.java",
+                    "class Plot {\n    Point origin() { return new Point(0, 0); }\n}\n",
+                ),
+                (
+                    "Shapes.cs",
+                    "public struct Size\n{\n    public int Width;\n}\n\n\
+                     public record Label(string Text);\n",
+                ),
+                (
+                    "Canvas.cs",
+                    "class Canvas\n{\n    int Area(Size size, Label label) => size.Width;\n}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        let uses_type = |file: &str| [(file.to_string(), "uses_type".to_string())];
+        assert_eq!(references_to_entity(&kg, "Point"), uses_type("Plot.java"));
+        assert_eq!(references_to_entity(&kg, "Size"), uses_type("Canvas.cs"));
+        assert_eq!(references_to_entity(&kg, "Label"), uses_type("Canvas.cs"));
+        assert_eq!(
+            references_to_entity(&kg, "Size.Width"),
+            [("Canvas.cs".to_string(), "reads".to_string())]
+        );
+    }
+
+    /// `(file, relation)` pairs, as [`references_to_entity`] lists them.
+    fn refs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(file, relation)| (file.to_string(), relation.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_bootstrap_java_calls_name_methods_not_fields() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "NamedEntity.java",
+                    r#"
+public class NamedEntity {
+    private String name;
+
+    public String getName() { return this.name; }
+}
+"#,
+                ),
+                // spring-petclinic: Spring's `view().name(...)` is not a use
+                // of the only `name` in the project, a field.
+                (
+                    "VetController.java",
+                    r#"
+class VetController {
+    String show(ModelAndView view) {
+        return view.name("vets").toString();
+    }
+}
+"#,
+                ),
+                // A builder method and the field it sets, declared first.
+                (
+                    "Options.java",
+                    r#"
+class Options {
+    int size;
+
+    Options size(int size) { this.size = size; return this; }
+
+    Options grow() { return size(this.size + 1); }
+}
+"#,
+                ),
+                (
+                    "Main.java",
+                    "class Main {\n    Options options() { return new Options().size(3); }\n}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            referencing_files(&kg, "NamedEntity.name", "NamedEntity.java"),
+            ["NamedEntity.java"]
+        );
+        // `size` names two definitions, so the call in Main.java, which is
+        // outside their file, is not linked to either.
+        assert_eq!(
+            references_to_entity(&kg, "size"),
+            refs(&[("Options.java", "calls")])
+        );
+        assert_eq!(
+            references_to_entity(&kg, "Options.size"),
+            refs(&[("Options.java", "reads"), ("Options.java", "writes")])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_csharp_types_and_calls_do_not_name_properties() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                // eShop: `Task.Delay(...)` is not a use of the only `Delay`
+                // in the project, a property.
+                (
+                    "AnimationBase.cs",
+                    "public class AnimationBase\n{\n    public uint Delay { get; set; }\n}\n",
+                ),
+                (
+                    "Startup.cs",
+                    "class Startup\n{\n    async Task Run()\n    {\n        await Task.Delay(100);\n    }\n}\n",
+                ),
+                // A property named after its type, declared before the type...
+                (
+                    "Models.cs",
+                    "public class Holder\n{\n    public Basket Basket { get; set; }\n}\n\n\
+                     public class Basket\n{\n}\n",
+                ),
+                // ...and one named after a library type.
+                (
+                    "BasketTests.cs",
+                    "public class BasketTests\n{\n    public TestContext TestContext { get; set; }\n}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert!(references_to_entity(&kg, "AnimationBase.Delay").is_empty());
+        assert_eq!(
+            references_to_entity(&kg, "Basket"),
+            refs(&[("Models.cs", "uses_type")])
+        );
+        assert!(references_to_entity(&kg, "Holder.Basket").is_empty());
+        assert!(references_to_entity(&kg, "BasketTests.TestContext").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_python_references_prefer_the_kind_they_name() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "models.py",
+                    r#"
+class Client:
+    json = None
+
+
+class Response:
+    def json(self):
+        return {}
+
+    @property
+    def text(self):
+        return ""
+
+
+class Route:
+    deprecated = False
+
+
+class User:
+    pass
+"#,
+                ),
+                (
+                    "app.py",
+                    r#"
+from models import Response, User
+
+
+def fetch(response: Response):
+    deprecated()
+    user = User()
+    return response.json(), response.text, user
+"#,
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // A method call names the method, not the attribute declared first.
+        assert_eq!(
+            references_to_entity(&kg, "json"),
+            refs(&[("app.py", "calls")])
+        );
+        assert!(references_to_entity(&kg, "Client.json").is_empty());
+        // A property is read like an attribute.
+        assert_eq!(
+            references_to_entity(&kg, "text"),
+            refs(&[("app.py", "reads")])
+        );
+        // A plain call names a function or a class, not an attribute.
+        assert!(references_to_entity(&kg, "Route.deprecated").is_empty());
+        assert_eq!(
+            references_to_entity(&kg, "User"),
+            refs(&[("app.py", "calls"), ("app.py", "uses_type")])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_typescript_references_skip_definitions_they_cannot_name() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "retry.ts",
+                    "export function withRetry() {}\n\n\
+                     export function shape() {\n  const object = {};\n  return object;\n}\n",
+                ),
+                (
+                    "client.ts",
+                    r#"import { withRetry } from './retry';
+
+interface Hooks {
+  withRetry: () => void;
+}
+
+export function run(hooks: Hooks) {
+  withRetry();
+  hooks.withRetry();
+  return z.object();
+}
+"#,
+                ),
+                ("trpc.ts", "export const initTRPC = { create() {} };\n"),
+                (
+                    "server.ts",
+                    "import { initTRPC } from './trpc';\n\nconst t = initTRPC.create();\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // The call names the imported function, not the property in its
+        // own file...
+        assert_eq!(
+            references_to_entity(&kg, "withRetry"),
+            refs(&[("client.ts", "calls"), ("client.ts", "uses_type")])
+        );
+        // ...and the method call names the property.
+        assert_eq!(
+            references_to_entity(&kg, "Hooks.withRetry"),
+            refs(&[("client.ts", "calls")])
+        );
+        // Zod's `z.object()` is not a use of a constant declared in a
+        // function of an imported file.
+        assert!(references_to_entity(&kg, "object").is_empty());
+        // An imported constant is still used where it is imported.
+        assert_eq!(
+            references_to_entity(&kg, "initTRPC"),
+            refs(&[("server.ts", "uses_type")])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_rust_method_calls_name_methods_and_writes_name_fields() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[(
+                "src/lib.rs",
+                r#"
+pub struct Config {
+    line_number: bool,
+}
+
+pub struct Builder {
+    config: Config,
+}
+
+impl Builder {
+    pub fn line_number(&mut self, yes: bool) -> &mut Builder {
+        self.config.line_number = yes;
+        self
+    }
+}
+
+pub fn build(b: &mut Builder) {
+    b.line_number(true);
+}
+"#,
+            )],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            references_to_entity(&kg, "line_number"),
+            refs(&[("src/lib.rs", "calls")])
+        );
+        assert_eq!(
+            references_to_entity(&kg, "Config.line_number"),
+            refs(&[("src/lib.rs", "writes")])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_go_type_uses_do_not_name_methods() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "chain.go",
+                    r#"package chi
+
+import "net/http"
+
+type Middlewares []func(http.Handler) http.Handler
+
+func (mws Middlewares) HandlerFunc(h http.HandlerFunc) http.Handler {
+	return h
+}
+"#,
+                ),
+                (
+                    "mux.go",
+                    r#"package chi
+
+import "net/http"
+
+type Mux struct{}
+
+func (mx *Mux) Get(pattern string, handlerFn http.HandlerFunc) {}
+
+func (mx *Mux) Route(pattern string) {}
+
+func (mx *Mux) Routes() []Route {
+	return nil
+}
+"#,
+                ),
+                (
+                    "tree.go",
+                    "package chi\n\ntype Route struct {\n\tPattern string\n}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // chi: `http.HandlerFunc` is net/http's type, not chi's method.
+        assert!(references_to_entity(&kg, "HandlerFunc").is_empty());
+        // `[]Route` names a type, not the method `Route` in the same file.
+        assert!(referencing_files(&kg, "Route", "mux.go").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_wildcard_import_names_module_level_definitions() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "pkg/_models.py",
+                    r#"
+TIMEOUT = 5
+
+
+class Client:
+    timeout = TIMEOUT
+
+    def send(self):
+        pass
+
+
+def request():
+    pass
+
+
+def _helper():
+    pass
+"#,
+                ),
+                ("pkg/__init__.py", "from ._models import *\n"),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        let from_init = refs(&[("pkg/__init__.py", "uses_type")]);
+        assert_eq!(references_to_entity(&kg, "TIMEOUT"), from_init);
+        assert_eq!(references_to_entity(&kg, "Client"), from_init);
+        assert_eq!(references_to_entity(&kg, "request"), from_init);
+        // Members are reached through their class, and `_helper` is private.
+        assert!(references_to_entity(&kg, "Client.timeout").is_empty());
+        assert!(references_to_entity(&kg, "send").is_empty());
+        assert!(references_to_entity(&kg, "_helper").is_empty());
     }
 }
