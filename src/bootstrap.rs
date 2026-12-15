@@ -978,9 +978,11 @@ fn resolve_import_to_file(
 ///
 /// The path is read with POSIX semantics (see [`relative_import_steps`]):
 /// from `src/sub`, `../utils` is `src/utils` and `../../utils` is `utils`.
-/// It is tried as a module file with each extension, then as a directory
-/// with an index file. A path that ends at a directory, such as `..` or
-/// the `.` of Python's `from . import x`, is tried only as a directory.
+/// It is tried as written, since Node, Deno and Bun load `./legacy.js`
+/// and `./router.ts` as they are; then as a module file with each
+/// extension; then as a directory with an index file. A path that ends at
+/// a directory, such as `..` or the `.` of Python's `from . import x`, is
+/// tried only as a directory.
 ///
 /// Unlike a bare module, a relative import is not looked for anywhere else
 /// in the project: it names one place, and a file with the same name
@@ -1008,12 +1010,12 @@ fn resolve_relative_import(
     let path = dirs.join("/");
     let names_directory = matches!(steps.last(), None | Some(&("" | "." | "..")));
 
-    let module_files = [
+    let extensions = [
         ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".cs",
-    ]
-    .iter()
-    .filter(|_| !names_directory)
-    .map(|ext| format!("{path}{ext}"));
+    ];
+    let module_files = std::iter::once(path.clone())
+        .chain(extensions.iter().map(|ext| format!("{path}{ext}")))
+        .filter(|_| !names_directory);
     let index_files = ["index.ts", "index.js", "index.tsx", "__init__.py", "mod.rs"]
         .iter()
         .map(|index| {
@@ -1287,6 +1289,33 @@ mod tests {
                     Some("src/components/index.ts"),
                 ),
                 ("..", "src/sub/a.ts", Some("src/index.ts")),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_resolve_import_to_file_takes_a_relative_path_with_its_extension() {
+        let files = file_set(&[
+            "scripts/build.js",
+            "scripts/build.ts",
+            "src/legacy.js",
+            "src/router.ts",
+            "src/utils.js",
+            "src/utils.ts",
+        ]);
+        assert_resolves(
+            &files,
+            &[
+                // The file the path names, as Node, Deno and Bun load it.
+                ("./legacy.js", "src/main.js", Some("src/legacy.js")),
+                ("./router.ts", "src/main.ts", Some("src/router.ts")),
+                ("../src/legacy.js", "scripts/run.js", Some("src/legacy.js")),
+                // The file as written, also when another file has its stem.
+                ("./build.ts", "scripts/run.js", Some("scripts/build.ts")),
+                ("./utils.js", "src/main.js", Some("src/utils.js")),
+                // Without an extension, as before.
+                ("./utils", "src/main.ts", Some("src/utils.ts")),
+                ("./missing.ts", "src/main.ts", None),
             ],
         );
     }
