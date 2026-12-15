@@ -154,11 +154,14 @@ counted per file.
 
 All seven cases currently score precision and recall 1.0. Seven entities
 picked by the author are a small sample, so read this as a regression suite
-rather than a general accuracy figure. CI runs it on every push, and the
-scores are in the log of the `accuracy benchmark` job. To run it locally:
+rather than a general accuracy figure. CI runs it on every push with
+`--min-precision 1 --min-recall 1`, so the `accuracy benchmark` job fails
+if any case reports a file that is not in its expected list or misses one
+that is. To run it locally:
 
 ```bash
 chartcode accuracy-bench   # clones into .chartcode/benchmarks/repos
+chartcode accuracy-bench --min-precision 1 --min-recall 1   # exits 1 if a case scores lower
 ```
 
 ## Tests

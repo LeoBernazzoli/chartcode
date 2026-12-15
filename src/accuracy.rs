@@ -68,6 +68,14 @@ pub struct BenchmarkRunResult {
     pub summary: BenchmarkSummary,
 }
 
+/// The lowest precision and recall each case may score. Zero, the default,
+/// accepts any score.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MinimumScores {
+    pub precision: f64,
+    pub recall: f64,
+}
+
 #[derive(Debug, Deserialize)]
 struct RepositoriesFile {
     repositories: Vec<BenchmarkRepository>,
@@ -294,6 +302,39 @@ pub fn format_benchmark_report(result: &BenchmarkRunResult) -> String {
     ));
 
     lines.join("\n")
+}
+
+/// One line for each case and metric that scores below `minimum`, such as
+/// `case: recall 0.500 (1/2) is below the minimum 1`. Empty when every case
+/// passes.
+pub fn check_minimum_scores(cases: &[BenchmarkCaseResult], minimum: MinimumScores) -> Vec<String> {
+    let mut failures = Vec::new();
+    for case in cases {
+        let metrics = &case.metrics;
+        let checks = [
+            (
+                "precision",
+                metrics.precision,
+                metrics.true_positives + metrics.false_positives,
+                minimum.precision,
+            ),
+            (
+                "recall",
+                metrics.recall,
+                metrics.true_positives + metrics.false_negatives,
+                minimum.recall,
+            ),
+        ];
+        for (metric, score, denominator, min) in checks {
+            if score < min {
+                failures.push(format!(
+                    "{}: {} {:.3} ({}/{}) is below the minimum {}",
+                    case.name, metric, score, metrics.true_positives, denominator, min
+                ));
+            }
+        }
+    }
+    failures
 }
 
 fn safe_ratio(numerator: usize, denominator: usize) -> f64 {
