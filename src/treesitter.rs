@@ -418,7 +418,7 @@ fn extract_entity_universal(
     let sig = first_line(node_text(node, source)).trim().to_string();
     let def = if entity_type != "Field" {
         if let Some(t) = parent_type {
-            format!("{}::{} — {}", t, name, sig)
+            member_definition(t, &name, &sig)
         } else {
             sig
         }
@@ -1371,6 +1371,27 @@ pub struct CodeEntity {
     pub line_end: usize,
 }
 
+/// The definition text of something that the type `owner` defines, such
+/// as a method: `Owner::name — signature`. [`member_owner`] reads it back.
+fn member_definition(owner: &str, name: &str, signature: &str) -> String {
+    format!("{owner}::{name} — {signature}")
+}
+
+/// The type that a field or method is a member of, as this module records
+/// it: `Owner` for a field named `Owner.name`, and for a method whose
+/// definition is `Owner::name — signature` (see [`member_definition`]).
+pub fn member_owner<'a>(name: &'a str, entity_type: &str, definition: &'a str) -> Option<&'a str> {
+    match entity_type {
+        "Field" => name.rsplit_once('.').map(|(owner, _)| owner),
+        "Method" => definition
+            .split_once(" — ")?
+            .0
+            .strip_suffix(name)?
+            .strip_suffix("::"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RefType {
     Calls,
@@ -1716,7 +1737,7 @@ fn extract_rust_item(
                 let name = node_text(&name_node, source).to_string();
                 let signature = first_line(node_text(node, source)).trim();
                 let (entity_type, definition) = match impl_type {
-                    Some(t) => ("Method", format!("{}::{} — {}", t, name, signature)),
+                    Some(t) => ("Method", member_definition(t, &name, signature)),
                     None => ("Function", signature.to_string()),
                 };
                 entities.push(CodeEntity {
@@ -2409,6 +2430,56 @@ class Settings:
                 ("Outer.inner", "this.inner = Inner()", 14),
                 ("Inner.value", "self.value = 1", 9),
             ])
+        );
+    }
+
+    #[test]
+    fn test_member_owner_reads_how_members_are_recorded() {
+        let code = r#"class User:
+    role = "admin"
+
+    def __init__(self, name):
+        self.name = name
+
+    def rename(self, name):
+        def check(value):
+            return value
+        self.name = check(name)
+
+
+def rename(user):
+    pass
+"#;
+        let (entities, _) = parse_file(code, "app/models.py");
+        let owners: Vec<(&str, &str, Option<&str>)> = entities
+            .iter()
+            .filter(|e| e.entity_type != "Import")
+            .map(|e| {
+                let owner = member_owner(&e.name, &e.entity_type, &e.definition);
+                (e.name.as_str(), e.entity_type.as_str(), owner)
+            })
+            .collect();
+        // A function nested in a method is recorded as a method of the
+        // class, as `rename` is.
+        assert_eq!(
+            owners,
+            [
+                ("User", "Struct", None),
+                ("User.name", "Field", Some("User")),
+                ("User.role", "Field", Some("User")),
+                ("__init__", "Method", Some("User")),
+                ("rename", "Method", Some("User")),
+                ("check", "Method", Some("User")),
+                ("rename", "Function", None),
+            ]
+        );
+
+        let rust = "impl Node {\n    pub fn new() -> Self { Node }\n}\n";
+        let (entities, _) = parse_file(rust, "src/model.rs");
+        let new = entities.iter().find(|e| e.name == "new").unwrap();
+        assert_eq!(
+            member_owner(&new.name, "Method", &new.definition),
+            Some("Node")
         );
     }
 
