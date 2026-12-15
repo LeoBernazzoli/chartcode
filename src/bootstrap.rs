@@ -978,33 +978,9 @@ fn resolve_import_to_file(
         .map(|p| normalize_code_path(&p.to_string_lossy()))
         .unwrap_or_default();
 
-    // Relative import: ./models, ../utils, .module
-    let is_relative = module_name.starts_with('.') || module_name.starts_with("./");
-
-    if is_relative {
-        let clean = module_name.trim_start_matches("./").trim_start_matches('.');
-        let base = if current_dir.is_empty() {
-            clean.to_string()
-        } else {
-            format!("{}/{}", current_dir, clean)
-        };
-
-        // Try extensions
-        for ext in &[
-            ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".cs",
-        ] {
-            let candidate = normalize_code_path(&format!("{}{}", base, ext));
-            if all_files.contains(&candidate) {
-                return Some(candidate);
-            }
-        }
-        // Try as directory with index
-        for idx in &["index.ts", "index.js", "index.tsx", "__init__.py", "mod.rs"] {
-            let candidate = normalize_code_path(&format!("{}/{}", base, idx));
-            if all_files.contains(&candidate) {
-                return Some(candidate);
-            }
-        }
+    // Relative import: ./models, ../utils, .models, ..models
+    if module_name.starts_with('.') {
+        return resolve_relative_import(module_name, &current_dir, all_files);
     }
 
     // Bare module: try proximity (same directory first, like Python)
@@ -1032,6 +1008,81 @@ fn resolve_import_to_file(
 
     // Project-wide search: the files whose path ends with the module path.
     closest_module_file(&module_path, &current_dir, all_files)
+}
+
+/// The file that a relative import loads: the module at a path from
+/// `current_dir`, the directory of the importing file.
+///
+/// The path is read with POSIX semantics (see [`relative_import_steps`]):
+/// from `src/sub`, `../utils` is `src/utils` and `../../utils` is `utils`.
+/// It is tried as a module file with each extension, then as a directory
+/// with an index file. A path that ends at a directory, such as `..` or
+/// the `.` of Python's `from . import x`, is tried only as a directory.
+///
+/// Unlike a bare module, a relative import is not looked for anywhere else
+/// in the project: it names one place, and a file with the same name
+/// elsewhere is another module. `None` if no indexed file is there, or if
+/// the path climbs above the project root.
+fn resolve_relative_import(
+    module_name: &str,
+    current_dir: &str,
+    all_files: &HashSet<String>,
+) -> Option<String> {
+    let steps = relative_import_steps(module_name);
+    let mut dirs: Vec<&str> = current_dir
+        .split('/')
+        .filter(|dir| !dir.is_empty())
+        .collect();
+    for &step in &steps {
+        match step {
+            "" | "." => {}
+            ".." => {
+                dirs.pop()?;
+            }
+            name => dirs.push(name),
+        }
+    }
+    let path = dirs.join("/");
+    let names_directory = matches!(steps.last(), None | Some(&("" | "." | "..")));
+
+    let module_files = [
+        ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".cs",
+    ]
+    .iter()
+    .filter(|_| !names_directory)
+    .map(|ext| format!("{path}{ext}"));
+    let index_files = ["index.ts", "index.js", "index.tsx", "__init__.py", "mod.rs"]
+        .iter()
+        .map(|index| {
+            if path.is_empty() {
+                index.to_string()
+            } else {
+                format!("{path}/{index}")
+            }
+        });
+    module_files
+        .chain(index_files)
+        .find(|candidate| all_files.contains(candidate))
+}
+
+/// The steps of the path that a relative import names: directory names,
+/// `.` for the directory itself and `..` for the one above it.
+///
+/// - JavaScript and TypeScript: the specifier is a path already, so
+///   `../../lib/utils` is `..`, `..`, `lib`, `utils`.
+/// - Python: the first leading dot is the package of the importing file,
+///   each further dot the package above it, and the dots after the name
+///   separate packages: `..models` is `..`, `models`, `.sub.models` is
+///   `sub`, `models`, and `.` has no steps.
+fn relative_import_steps(module_name: &str) -> Vec<&str> {
+    if module_name.contains('/') {
+        return module_name.split('/').collect();
+    }
+    let module = module_name.trim_start_matches('.');
+    let dots = module_name.len() - module.len();
+    let mut steps = vec![".."; dots.saturating_sub(1)];
+    steps.extend(module.split('.').filter(|name| !name.is_empty()));
+    steps
 }
 
 /// Endings of the files that the project-wide search of
@@ -1077,16 +1128,12 @@ fn closest_module_file(
 /// Whether `file` ends with `module_path` and one of
 /// [`MODULE_FILE_ENDINGS`], with the module path starting at a path
 /// component: `utils` names `utils.py`, `lib/utils.py` and
-/// `utils/__init__.py`, but not `string_utils.py`. A module path that
-/// starts with `/`, such as `/sub/models` for the relative `.sub.models`,
-/// is at a component boundary already.
+/// `utils/__init__.py`, but not `string_utils.py`.
 fn names_module(file: &str, module_path: &str) -> bool {
     MODULE_FILE_ENDINGS.iter().any(|ending| {
         file.strip_suffix(ending)
             .and_then(|rest| rest.strip_suffix(module_path))
-            .is_some_and(|before| {
-                before.is_empty() || before.ends_with('/') || module_path.starts_with('/')
-            })
+            .is_some_and(|before| before.is_empty() || before.ends_with('/'))
     })
 }
 
@@ -1231,12 +1278,7 @@ mod tests {
 
     #[test]
     fn test_resolve_import_to_file_matches_whole_path_components() {
-        let files = file_set(&[
-            "app/types.py",
-            "app/sub/models.py",
-            "lib/sub/models.py",
-            "tests/test_sub_types.py",
-        ]);
+        let files = file_set(&["app/types.py", "tests/test_sub_types.py"]);
         let resolve = |module: &str, from: &str| resolve_import_to_file(module, from, &files);
         // `types` is not the end of `test_sub_types`, however close it is.
         assert_eq!(
@@ -1244,11 +1286,99 @@ mod tests {
             Some("app/types.py")
         );
         assert_eq!(resolve("sub_types", "tests/test_main.py"), None);
-        // A dotted relative import that the relative lookup misses is
-        // still found by the project-wide search.
-        assert_eq!(
-            resolve(".sub.models", "app/main.py").as_deref(),
-            Some("app/sub/models.py")
+    }
+
+    /// Check that each `(module, importing file, resolved file)` of
+    /// `cases` resolves among `files`.
+    fn assert_resolves(files: &HashSet<String>, cases: &[(&str, &str, Option<&str>)]) {
+        for &(module, from, expected) in cases {
+            assert_eq!(
+                resolve_import_to_file(module, from, files).as_deref(),
+                expected,
+                "{module} from {from}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_import_to_file_follows_relative_paths() {
+        let files = file_set(&[
+            "lib/utils.ts",
+            "src/components/index.ts",
+            "src/index.ts",
+            "src/sub/utils.ts",
+            "src/utils.ts",
+        ]);
+        assert_resolves(
+            &files,
+            &[
+                ("./utils", "src/sub/a.ts", Some("src/sub/utils.ts")),
+                ("../utils", "src/sub/a.ts", Some("src/utils.ts")),
+                ("../../utils", "src/sub/deep/a.ts", Some("src/utils.ts")),
+                ("../../lib/utils", "src/sub/a.ts", Some("lib/utils.ts")),
+                ("./sub/../utils", "src/a.ts", Some("src/utils.ts")),
+                // A directory: its index file.
+                (
+                    "../components",
+                    "src/sub/a.ts",
+                    Some("src/components/index.ts"),
+                ),
+                ("..", "src/sub/a.ts", Some("src/index.ts")),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_resolve_import_to_file_counts_python_relative_dots() {
+        let files = file_set(&[
+            "lib/models.py",
+            "pkg/__init__.py",
+            "pkg/models.py",
+            "pkg/settings/__init__.py",
+            "pkg/sub/__init__.py",
+            "pkg/sub/deep/views.py",
+            "pkg/sub/models.py",
+            "pkg/sub/views.py",
+        ]);
+        assert_resolves(
+            &files,
+            &[
+                // One dot: the package of the importing file.
+                (".models", "pkg/sub/views.py", Some("pkg/sub/models.py")),
+                // Each further dot: the package above.
+                ("..models", "pkg/sub/views.py", Some("pkg/models.py")),
+                ("...models", "pkg/sub/deep/views.py", Some("pkg/models.py")),
+                (
+                    "..settings",
+                    "pkg/sub/views.py",
+                    Some("pkg/settings/__init__.py"),
+                ),
+                // Dots after the name: subpackages.
+                (".sub.models", "pkg/views.py", Some("pkg/sub/models.py")),
+                // `from . import x`, `from .. import x`: the package itself.
+                (".", "pkg/sub/views.py", Some("pkg/sub/__init__.py")),
+                ("..", "pkg/sub/views.py", Some("pkg/__init__.py")),
+            ],
+        );
+
+        // The package, not the module next to it with the same name.
+        let files = file_set(&["app.py", "app/__init__.py", "app/views.py"]);
+        assert_resolves(&files, &[(".", "app/views.py", Some("app/__init__.py"))]);
+    }
+
+    #[test]
+    fn test_resolve_import_to_file_stops_at_the_project_root() {
+        let files = file_set(&["models.py", "utils.ts"]);
+        assert_resolves(
+            &files,
+            &[
+                ("../utils", "src/a.ts", Some("utils.ts")),
+                ("..models", "pkg/views.py", Some("models.py")),
+                // Above the project root.
+                ("../utils", "a.ts", None),
+                ("../../utils", "src/a.ts", None),
+                ("...models", "pkg/views.py", None),
+            ],
         );
     }
 
@@ -1285,6 +1415,21 @@ mod tests {
         assert_eq!(
             resolve("types", "src/main.rs").as_deref(),
             Some("src/types.rs")
+        );
+    }
+
+    #[test]
+    fn test_resolve_import_to_file_looks_for_relative_imports_in_one_place() {
+        // The modules are not where the imports say, and the files with
+        // the same names elsewhere are other modules.
+        let files = file_set(&["lib/helpers.ts", "lib/models.py", "lib/sub/models.py"]);
+        assert_resolves(
+            &files,
+            &[
+                ("./helpers", "src/a.ts", None),
+                (".models", "pkg/views.py", None),
+                (".sub.models", "pkg/views.py", None),
+            ],
         );
     }
 
@@ -1618,6 +1763,52 @@ class OwnerController {
             referencing_files(&kg, "format", "app/utils/logging.py"),
             ["app/main.py"]
         );
+    }
+
+    #[test]
+    fn test_bootstrap_resolves_parent_relative_imports() {
+        let dir = tempdir().unwrap();
+        // Two definitions of each name, so that only the import can pick
+        // the right one.
+        let helper = "export function helper() {}\n";
+        let user = "class User:\n    pass\n";
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/sub/a.ts",
+                    "import { helper } from '../utils';\n\nhelper();\n",
+                ),
+                (
+                    "src/b.ts",
+                    "import { helper } from './utils';\n\nhelper();\n",
+                ),
+                ("src/utils.ts", helper),
+                ("lib/utils.ts", helper),
+                (
+                    "pkg/sub/views.py",
+                    "from ..models import User\n\n\ndef make() -> User:\n    return User()\n",
+                ),
+                ("pkg/__init__.py", ""),
+                ("pkg/sub/__init__.py", ""),
+                ("pkg/models.py", user),
+                ("lib/__init__.py", ""),
+                ("lib/models.py", user),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            referencing_files(&kg, "helper", "src/utils.ts"),
+            ["src/b.ts", "src/sub/a.ts"]
+        );
+        assert!(referencing_files(&kg, "helper", "lib/utils.ts").is_empty());
+        assert_eq!(
+            referencing_files(&kg, "User", "pkg/models.py"),
+            ["pkg/sub/views.py"]
+        );
+        assert!(referencing_files(&kg, "User", "lib/models.py").is_empty());
     }
 
     const MODELS_PY: &str = "\
