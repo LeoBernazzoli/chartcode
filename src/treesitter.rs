@@ -86,9 +86,7 @@ fn parse_with_style(
         style,
         Scope::default(),
     );
-    if matches!(style, LangStyle::Python) {
-        add_python_base_classes(&root, bytes, &mut references);
-    }
+    add_base_classes(&root, bytes, style, &mut references);
 
     (entities, references)
 }
@@ -99,17 +97,28 @@ struct Scope<'a> {
     /// The type that the node is a member of: the type of a Rust `impl`
     /// block, or the class or similar type whose body the node is in.
     parent_type: Option<&'a str>,
-    /// In a Python method: its receiver, also in the functions nested in
-    /// the method (see [`python_receiver_within`]).
-    receiver: Option<PythonReceiver<'a>>,
+    /// In a method: its receiver, also in the functions nested in the
+    /// method that see it (see [`receiver_within`]).
+    receiver: Option<Receiver<'a>>,
 }
 
-/// The receiver of a Python method: the name of its first parameter
-/// (`self`, or `cls` in a class method), and the class of the method.
+/// The receiver of a method, and the class of the method. In Python, a
+/// parameter names the receiver: the first one, `self`, or `cls` in a
+/// class method. TypeScript, JavaScript, Java and C# name it `this`.
 #[derive(Clone, Copy)]
-struct PythonReceiver<'a> {
+struct Receiver<'a> {
+    /// The parameter, or the keyword, that names the receiver.
     name: &'a str,
     class: &'a str,
+}
+
+/// The receiver that the keyword `this` names in the body of `class`, a
+/// class or similar type declaration.
+fn this_receiver<'a>(class: &tree_sitter::Node, source: &'a [u8]) -> Option<Receiver<'a>> {
+    Some(Receiver {
+        name: "this",
+        class: node_text(&class.child_by_field_name("name")?, source),
+    })
 }
 
 /// Universal AST walker — extracts entities and references for any supported language.
@@ -139,8 +148,8 @@ fn extract_generic(
     // from the other grammars, and C# has no `type_identifier`, so each
     // has its own extractor.
     match style {
-        LangStyle::Java => extract_java_refs(node, source, file, refs),
-        LangStyle::CSharp => extract_csharp_refs(node, source, file, refs),
+        LangStyle::Java => extract_java_refs(node, source, file, refs, scope.receiver),
+        LangStyle::CSharp => extract_csharp_refs(node, source, file, refs, scope.receiver),
         _ => extract_ref_universal(node, source, file, refs, style, scope.receiver),
     }
 
@@ -176,11 +185,7 @@ fn extract_generic(
     };
     let inner = Scope {
         parent_type: new_parent.as_deref(),
-        receiver: if matches!(style, LangStyle::Python) {
-            python_receiver_within(node, source, scope.receiver)
-        } else {
-            None
-        },
+        receiver: receiver_within(node, source, style, scope.receiver),
     };
 
     let mut cursor = node.walk();
@@ -653,23 +658,60 @@ fn collect_receiver_attributes<'a>(
     }
 }
 
-/// [`CodeReference::receiver_classes`] of `access`, a Python attribute
-/// such as `self.x`: the class of `receiver`, if the object of `access` is
-/// that receiver. [`add_python_base_classes`] adds the base classes once
-/// the whole file is read.
-fn python_receiver_classes(
+/// [`CodeReference::receiver_classes`] of `access`, a member access such as
+/// `self.x` in Python or `this.x` in Java: the class of `receiver`, if the
+/// object of `access` is that receiver. [`add_base_classes`] adds the base
+/// classes once the whole file is read.
+fn receiver_classes(
     access: &tree_sitter::Node,
     source: &[u8],
-    receiver: Option<PythonReceiver>,
+    receiver: Option<Receiver>,
+) -> Vec<String> {
+    // Python `attribute`, JavaScript `member_expression`, Java
+    // `field_access` and `method_invocation`, C# `member_access_expression`.
+    let object = ["object", "expression"]
+        .into_iter()
+        .find_map(|field| access.child_by_field_name(field));
+    receiver_classes_of(object, source, receiver)
+}
+
+/// [`CodeReference::receiver_classes`] of a member access on `object`.
+fn receiver_classes_of(
+    object: Option<tree_sitter::Node>,
+    source: &[u8],
+    receiver: Option<Receiver>,
 ) -> Vec<String> {
     receiver
-        .filter(|receiver| {
-            access.child_by_field_name("object").is_some_and(|object| {
-                object.kind() == "identifier" && node_text(&object, source) == receiver.name
-            })
-        })
+        .filter(|receiver| object.is_some_and(|object| names_receiver(&object, source, receiver)))
         .map(|receiver| vec![receiver.class.to_string()])
         .unwrap_or_default()
+}
+
+/// Whether `object`, the object of a member access, is `receiver`: the
+/// parameter or the keyword that names it.
+fn names_receiver(object: &tree_sitter::Node, source: &[u8], receiver: &Receiver) -> bool {
+    match object.kind() {
+        "identifier" => node_text(object, source) == receiver.name,
+        "this" => receiver.name == "this",
+        _ => false,
+    }
+}
+
+/// The receiver in the children of `node`, given `outer`, the receiver
+/// around it.
+fn receiver_within<'a>(
+    node: &tree_sitter::Node,
+    source: &'a [u8],
+    style: LangStyle,
+    outer: Option<Receiver<'a>>,
+) -> Option<Receiver<'a>> {
+    match style {
+        LangStyle::Python => python_receiver_within(node, source, outer),
+        LangStyle::TypeScript | LangStyle::JavaScript => js_receiver_within(node, source, outer),
+        LangStyle::Java => java_receiver_within(node, source, outer),
+        LangStyle::CSharp => csharp_receiver_within(node, source, outer),
+        LangStyle::Rust | LangStyle::Go => None,
+    }
 }
 
 /// The receiver in the children of a Python `node`, given `outer`, the
@@ -679,15 +721,15 @@ fn python_receiver_classes(
 fn python_receiver_within<'a>(
     node: &tree_sitter::Node,
     source: &'a [u8],
-    outer: Option<PythonReceiver<'a>>,
-) -> Option<PythonReceiver<'a>> {
+    outer: Option<Receiver<'a>>,
+) -> Option<Receiver<'a>> {
     match node.kind() {
         "function_definition" => {
             if let Some(class) = python_method_class(node) {
                 if python_is_static_method(node, source) {
                     return None;
                 }
-                return Some(PythonReceiver {
+                return Some(Receiver {
                     name: python_first_parameter(node, source)?,
                     class: node_text(&class.child_by_field_name("name")?, source),
                 });
@@ -697,6 +739,82 @@ fn python_receiver_within<'a>(
         _ => return outer,
     }
     outer.filter(|receiver| !python_binds_parameter(node, receiver.name, source))
+}
+
+/// The receiver in the children of a TypeScript or JavaScript `node`,
+/// given `outer`, the receiver around it. `this` names the class in the
+/// body of a class declaration, also in arrow functions there, which keep
+/// the `this` around them. A function has a `this` of its own, and so has
+/// a method of an object literal: the object. So has a class expression,
+/// whose members this module does not record as members of a class.
+fn js_receiver_within<'a>(
+    node: &tree_sitter::Node,
+    source: &'a [u8],
+    outer: Option<Receiver<'a>>,
+) -> Option<Receiver<'a>> {
+    match node.kind() {
+        "class_declaration" => this_receiver(node, source),
+        "class"
+        | "function_declaration"
+        | "function_expression"
+        | "generator_function_declaration"
+        | "generator_function" => None,
+        "method_definition"
+            if node
+                .parent()
+                .is_some_and(|parent| parent.kind() != "class_body") =>
+        {
+            None
+        }
+        _ => outer,
+    }
+}
+
+/// The receiver in the children of a Java `node`, given `outer`, the
+/// receiver around it. `this` names the class, interface, enum or record
+/// whose body it is in, also in lambdas, but not in the body of an
+/// anonymous class (`new Runnable() { ... }`, or an enum constant with a
+/// body), whose methods this module records as members of the class
+/// around it.
+fn java_receiver_within<'a>(
+    node: &tree_sitter::Node,
+    source: &'a [u8],
+    outer: Option<Receiver<'a>>,
+) -> Option<Receiver<'a>> {
+    match node.kind() {
+        "class_declaration"
+        | "interface_declaration"
+        | "enum_declaration"
+        | "record_declaration" => this_receiver(node, source),
+        "class_body"
+            if node.parent().is_some_and(|parent| {
+                matches!(
+                    parent.kind(),
+                    "object_creation_expression" | "enum_constant"
+                )
+            }) =>
+        {
+            None
+        }
+        _ => outer,
+    }
+}
+
+/// The receiver in the children of a C# `node`, given `outer`, the
+/// receiver around it: `this` names the class, struct, record or interface
+/// whose body it is in, also in lambdas and local functions.
+fn csharp_receiver_within<'a>(
+    node: &tree_sitter::Node,
+    source: &'a [u8],
+    outer: Option<Receiver<'a>>,
+) -> Option<Receiver<'a>> {
+    match node.kind() {
+        "class_declaration"
+        | "struct_declaration"
+        | "record_declaration"
+        | "interface_declaration" => this_receiver(node, source),
+        _ => outer,
+    }
 }
 
 /// The class that a Python function is a method of: the class whose
@@ -758,17 +876,22 @@ fn python_parameter_name<'a>(parameter: &tree_sitter::Node, source: &'a [u8]) ->
 }
 
 /// Complete the [`CodeReference::receiver_classes`] of the references
-/// that [`python_receiver_classes`] gave a class with the base classes
-/// that the module shows: those its `class` statement names and, for each
-/// base that the module defines too, the bases of that one, and so on.
-fn add_python_base_classes(root: &tree_sitter::Node, source: &[u8], refs: &mut [CodeReference]) {
+/// that [`receiver_classes`] gave a class with the base classes that the
+/// file shows: those the declaration of the class names and, for each
+/// base that the file declares too, the bases of that one, and so on.
+fn add_base_classes(
+    root: &tree_sitter::Node,
+    source: &[u8],
+    style: LangStyle,
+    refs: &mut [CodeReference],
+) {
     if refs
         .iter()
         .all(|reference| reference.receiver_classes.is_empty())
     {
         return;
     }
-    let bases = python_class_bases(root, source);
+    let bases = class_bases(root, source, style);
     let mut lineages: HashMap<String, Vec<String>> = HashMap::new();
     for reference in refs.iter_mut() {
         let Some(class) = reference.receiver_classes.first().cloned() else {
@@ -776,34 +899,29 @@ fn add_python_base_classes(root: &tree_sitter::Node, source: &[u8], refs: &mut [
         };
         let lineage = lineages
             .entry(class)
-            .or_insert_with_key(|class| python_class_lineage(class, &bases));
+            .or_insert_with_key(|class| class_lineage(class, &bases));
         reference.receiver_classes.clone_from(lineage);
     }
 }
 
-/// Each class that a Python module defines, at any depth, with the names
-/// of its base classes in the order its `class` statement gives them (see
-/// [`python_base_name`]). Two classes with the same name share an entry.
-fn python_class_bases<'a>(
+/// Each class or similar type that a file declares, at any depth, with
+/// the names of its base classes and interfaces in the order its
+/// declaration gives them (see [`declared_bases`]). Two classes with the
+/// same name share an entry.
+fn class_bases<'a>(
     root: &tree_sitter::Node,
     source: &'a [u8],
+    style: LangStyle,
 ) -> HashMap<&'a str, Vec<&'a str>> {
     let mut bases: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
-        if node.kind() == "class_definition"
-            && let Some(name) = node.child_by_field_name("name")
-        {
-            let class_bases = bases.entry(node_text(&name, source)).or_default();
-            if let Some(superclasses) = node.child_by_field_name("superclasses") {
-                let mut arguments = superclasses.walk();
-                for argument in superclasses.named_children(&mut arguments) {
-                    if let Some(base) = python_base_name(&argument, source)
-                        && !class_bases.contains(&base)
-                    {
-                        class_bases.push(base);
-                    }
+        if let Some((class, declared)) = declared_bases(&node, source, style) {
+            let class_bases = bases.entry(class).or_default();
+            for base in declared {
+                if !class_bases.contains(&base) {
+                    class_bases.push(base);
                 }
             }
         }
@@ -818,27 +936,134 @@ fn python_class_bases<'a>(
     }
 }
 
-/// The name of the base class that an argument of a Python `class`
-/// statement gives: `Base` for `Base`, `module.Base` and `Base[T]`. None
-/// for keyword arguments such as `metaclass=Meta`, and for `*bases`.
-fn python_base_name<'a>(argument: &tree_sitter::Node, source: &'a [u8]) -> Option<&'a str> {
-    match argument.kind() {
-        "identifier" => Some(node_text(argument, source)),
-        "attribute" => argument
-            .child_by_field_name("attribute")
+/// The name of the class or similar type that `node` declares, if it is a
+/// declaration of one, with the names of the base classes and interfaces
+/// that the declaration gives: Python `class C(Base)`, TypeScript and
+/// JavaScript `class C extends Base implements I`, Java `class C extends
+/// Base implements I` and `interface I extends J`, C# `class C : Base, I`.
+fn declared_bases<'a>(
+    node: &tree_sitter::Node,
+    source: &'a [u8],
+    style: LangStyle,
+) -> Option<(&'a str, Vec<&'a str>)> {
+    let bases: Vec<tree_sitter::Node> = match (style, node.kind()) {
+        (LangStyle::Python, "class_definition") => {
+            named_children_of(node.child_by_field_name("superclasses"))
+        }
+        (LangStyle::TypeScript | LangStyle::JavaScript, "class_declaration") => {
+            // JavaScript names the base right in `class_heritage`;
+            // TypeScript in an `extends_clause`, followed by an
+            // `implements_clause`.
+            let heritage = child_of_kind(node, "class_heritage");
+            named_children_of(heritage)
+                .into_iter()
+                .flat_map(|clause| match clause.kind() {
+                    "extends_clause" | "implements_clause" => named_children_of(Some(clause)),
+                    _ => vec![clause],
+                })
+                .collect()
+        }
+        (
+            LangStyle::Java,
+            "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration",
+        ) => {
+            // `superclass` holds a type; `super_interfaces` (`implements`)
+            // and `extends_interfaces` a list of them.
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .flat_map(|child| match child.kind() {
+                    "superclass" => named_children_of(Some(child)),
+                    "super_interfaces" | "extends_interfaces" => {
+                        named_children_of(child_of_kind(&child, "type_list"))
+                    }
+                    _ => Vec::new(),
+                })
+                .collect()
+        }
+        (
+            LangStyle::CSharp,
+            "class_declaration"
+            | "struct_declaration"
+            | "record_declaration"
+            | "interface_declaration",
+        ) => named_children_of(child_of_kind(node, "base_list")),
+        _ => return None,
+    };
+    let class = node_text(&node.child_by_field_name("name")?, source);
+    let names = bases
+        .iter()
+        .filter_map(|base| base_name(base, source, style))
+        .collect();
+    Some((class, names))
+}
+
+/// The named children of `node`, if there is one.
+fn named_children_of<'tree>(
+    node: Option<tree_sitter::Node<'tree>>,
+) -> Vec<tree_sitter::Node<'tree>> {
+    let Some(node) = node else {
+        return Vec::new();
+    };
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).collect()
+}
+
+/// The first child of `node` of `kind`.
+fn child_of_kind<'tree>(
+    node: &tree_sitter::Node<'tree>,
+    kind: &str,
+) -> Option<tree_sitter::Node<'tree>> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .find(|child| child.kind() == kind)
+}
+
+/// The name of the class that `base`, an entry of the bases a class
+/// declaration lists (see [`declared_bases`]), names: `Base` for `Base`,
+/// `module.Base` and `Base[T]` in Python, and for `Base`, `pkg.Base` and
+/// `Base<T>` in the other languages. None for what names no class, such
+/// as Python's `metaclass=Meta` and `*bases`, a JavaScript mixin call
+/// (`extends mixin(Base)`) or TypeScript type arguments.
+fn base_name<'a>(base: &tree_sitter::Node, source: &'a [u8], style: LangStyle) -> Option<&'a str> {
+    match (style, base.kind()) {
+        (LangStyle::CSharp, "primary_constructor_base_type") => {
+            base_name(&base.child_by_field_name("type")?, source, style)
+        }
+        (LangStyle::CSharp, _) => csharp_type_name(base).map(|name| node_text(&name, source)),
+        (_, "identifier" | "type_identifier") => Some(node_text(base, source)),
+        // Python `module.Base`, JavaScript `ns.Base`.
+        (_, "attribute" | "member_expression") => ["attribute", "property"]
+            .into_iter()
+            .find_map(|field| base.child_by_field_name(field))
             .map(|name| node_text(&name, source)),
-        "subscript" => python_base_name(&argument.child_by_field_name("value")?, source),
+        // Python `Base[T]`.
+        (_, "subscript") => base_name(&base.child_by_field_name("value")?, source, style),
+        // TypeScript `Base<T>` and `ns.Base`.
+        (_, "generic_type" | "nested_type_identifier")
+            if base.child_by_field_name("name").is_some() =>
+        {
+            base_name(&base.child_by_field_name("name")?, source, style)
+        }
+        // Java `Base<T>` holds the type first, `pkg.Base` the name last.
+        (LangStyle::Java, "generic_type") => base_name(&base.named_child(0)?, source, style),
+        (LangStyle::Java, "scoped_type_identifier") => {
+            base_name(&last_named_child(base)?, source, style)
+        }
         _ => None,
     }
 }
 
-/// `class` followed by its base classes in `bases`, theirs, and so on,
-/// in the order Python looks for an attribute in them: depth first, from
-/// left to right. Python's order differs from it only when two bases
-/// share a base of their own. A class that comes back is left out, such
-/// as `orig.sdist` in `class sdist(orig.sdist)`, which the name cannot
-/// tell apart from the class itself.
-fn python_class_lineage(class: &str, bases: &HashMap<&str, Vec<&str>>) -> Vec<String> {
+/// `class` followed by its base classes in `bases`, theirs, and so on:
+/// depth first, from left to right, the order in which Python looks for
+/// an attribute in them, and in which Java and TypeScript look in a
+/// superclass before an interface. Python's order differs from it only
+/// when two bases share a base of their own. A class that comes back is
+/// left out, such as `orig.sdist` in `class sdist(orig.sdist)`, which the
+/// name cannot tell apart from the class itself.
+fn class_lineage(class: &str, bases: &HashMap<&str, Vec<&str>>) -> Vec<String> {
     let mut lineage: Vec<String> = Vec::new();
     let mut pending = vec![class];
     while let Some(next) = pending.pop() {
@@ -854,14 +1079,14 @@ fn python_class_lineage(class: &str, bases: &HashMap<&str, Vec<&str>>) -> Vec<St
 }
 
 /// Extract references for Rust, Python, TypeScript, JavaScript and Go.
-/// `receiver` is the one around `node` in Python code, if any.
+/// `receiver` is the one around `node`, if any.
 fn extract_ref_universal(
     node: &tree_sitter::Node,
     source: &[u8],
     file: &str,
     refs: &mut Vec<CodeReference>,
     style: LangStyle,
-    receiver: Option<PythonReceiver>,
+    receiver: Option<Receiver>,
 ) {
     let kind = node.kind();
 
@@ -909,7 +1134,7 @@ fn extract_ref_universal(
                             source_line: node.start_position().row + 1,
                             target_name: node_text(&method, source).to_string(),
                             ref_type: RefType::MethodCall,
-                            receiver_classes: python_receiver_classes(&func, source, receiver),
+                            receiver_classes: receiver_classes(&func, source, receiver),
                         });
                     }
                 }
@@ -987,7 +1212,7 @@ fn extract_ref_universal(
                     } else {
                         RefType::ReadsField
                     },
-                    receiver_classes: python_receiver_classes(node, source, receiver),
+                    receiver_classes: receiver_classes(node, source, receiver),
                 });
             }
         }
@@ -1150,13 +1375,16 @@ fn extract_java_refs(
     source: &[u8],
     file: &str,
     refs: &mut Vec<CodeReference>,
+    receiver: Option<Receiver>,
 ) {
     match node.kind() {
-        // compute(), w.compute(), Widget.create()
+        // compute(), w.compute(), Widget.create(), this.compute()
         "method_invocation" => {
             if let Some(name) = node.child_by_field_name("name") {
                 if node.child_by_field_name("object").is_some() {
-                    push_reference(refs, file, &name, source, RefType::MethodCall);
+                    let classes = receiver_classes(node, source, receiver);
+                    let ref_type = RefType::MethodCall;
+                    push_reference_through(refs, file, &name, source, ref_type, classes);
                 } else if !is_builtin(node_text(&name, source), LangStyle::Java) {
                     push_reference(refs, file, &name, source, RefType::Calls);
                 }
@@ -1166,13 +1394,17 @@ fn extract_java_refs(
         // Widget::new, which ends with the `new` keyword.
         "method_reference" => {
             if let Some(name) = last_child(node).filter(|n| n.kind() == "identifier") {
-                push_reference(refs, file, &name, source, RefType::MethodCall);
+                let classes = receiver_classes_of(node.named_child(0), source, receiver);
+                let ref_type = RefType::MethodCall;
+                push_reference_through(refs, file, &name, source, ref_type, classes);
             }
         }
         // w.size, this.size = size, w.size++
         "field_access" => {
             if let Some(field) = node.child_by_field_name("field") {
-                push_reference(refs, file, &field, source, member_access_ref_type(node));
+                let classes = receiver_classes(node, source, receiver);
+                let ref_type = member_access_ref_type(node);
+                push_reference_through(refs, file, &field, source, ref_type, classes);
             }
         }
         "type_identifier" if !is_primitive_type(node_text(node, source), LangStyle::Java) => {
@@ -1191,26 +1423,29 @@ fn extract_csharp_refs(
     source: &[u8],
     file: &str,
     refs: &mut Vec<CodeReference>,
+    receiver: Option<Receiver>,
 ) {
     match node.kind() {
-        // Compute(), Build<T>(), w.Compute(), w?.Compute()
+        // Compute(), Build<T>(), w.Compute(), w?.Compute(), this.Compute()
         "invocation_expression" => {
-            if let Some((name, ref_type)) = node
-                .child_by_field_name("function")
-                .and_then(|function| csharp_callee(&function))
+            if let Some(function) = node.child_by_field_name("function")
+                && let Some((name, ref_type)) = csharp_callee(&function)
                 && (ref_type == RefType::MethodCall
                     || !is_builtin(node_text(&name, source), LangStyle::CSharp))
             {
-                push_reference(refs, file, &name, source, ref_type);
+                let classes = receiver_classes(&function, source, receiver);
+                push_reference_through(refs, file, &name, source, ref_type, classes);
             }
         }
-        // w.Size, x.Size = 3, w?.Size; not the method of a call
+        // w.Size, x.Size = 3, w?.Size, this.Size; not the method of a call
         "member_access_expression" | "member_binding_expression" if !is_csharp_callee(node) => {
             if let Some(name) = node
                 .child_by_field_name("name")
                 .and_then(|name| csharp_simple_name(&name))
             {
-                push_reference(refs, file, &name, source, member_access_ref_type(node));
+                let classes = receiver_classes(node, source, receiver);
+                let ref_type = member_access_ref_type(node);
+                push_reference_through(refs, file, &name, source, ref_type, classes);
             }
         }
         // new Widget { Size = 3 }: an object initializer sets Widget.Size
@@ -1367,12 +1602,25 @@ fn push_reference(
     source: &[u8],
     ref_type: RefType,
 ) {
+    push_reference_through(refs, file, name_node, source, ref_type, Vec::new());
+}
+
+/// Record a reference to the name that `name_node` spells, with its
+/// [`CodeReference::receiver_classes`].
+fn push_reference_through(
+    refs: &mut Vec<CodeReference>,
+    file: &str,
+    name_node: &tree_sitter::Node,
+    source: &[u8],
+    ref_type: RefType,
+    receiver_classes: Vec<String>,
+) {
     refs.push(CodeReference {
         source_file: file.into(),
         source_line: name_node.start_position().row + 1,
         target_name: node_text(name_node, source).to_string(),
         ref_type,
-        receiver_classes: Vec::new(),
+        receiver_classes,
     });
 }
 
@@ -1380,6 +1628,12 @@ fn last_child<'tree>(node: &tree_sitter::Node<'tree>) -> Option<tree_sitter::Nod
     node.child_count()
         .checked_sub(1)
         .and_then(|last| node.child(last))
+}
+
+fn last_named_child<'tree>(node: &tree_sitter::Node<'tree>) -> Option<tree_sitter::Node<'tree>> {
+    node.named_child_count()
+        .checked_sub(1)
+        .and_then(|last| node.named_child(last))
 }
 
 fn collect_python_superclass_names(
@@ -1745,9 +1999,9 @@ pub struct CodeReference {
     pub target_name: String,
     pub ref_type: RefType,
     /// For a reference through the receiver of a method, such as `self.x`
-    /// in Python: the class of the receiver, then its base classes as far
-    /// as the file shows them, in the order Python looks for an attribute
-    /// in them. Empty for any other reference.
+    /// in Python or `this.x` in Java: the class of the receiver, then its
+    /// base classes and interfaces as far as the file shows them, in the
+    /// order of [`class_lineage`]. Empty for any other reference.
     pub receiver_classes: Vec<String>,
 }
 
@@ -2887,6 +3141,273 @@ def rename(user):
         assert_eq!(
             member_owner(&new.name, "Method", &new.definition),
             Some("Node")
+        );
+    }
+
+    /// The references parsed from `code` in `file`, but uses of types:
+    /// line, kind, name and receiver classes of each.
+    fn member_and_call_refs(code: &str, file: &str) -> Vec<(usize, RefType, String, Vec<String>)> {
+        let (_, refs) = parse_file(code, file);
+        refs.into_iter()
+            .filter(|r| r.ref_type != RefType::UsesType)
+            .map(|r| (r.source_line, r.ref_type, r.target_name, r.receiver_classes))
+            .collect()
+    }
+
+    #[test]
+    fn test_parse_file_typescript_this_references_name_their_class() {
+        // `this` in a method, also in an arrow function there, is the
+        // class. A function and a method of an object literal have a
+        // `this` of their own.
+        let code = r#"class Widget {
+  size = 0;
+  grow(): number {
+    this.size = this.size + 1;
+    const later = () => this.render();
+    function detached(this: Panel) {
+      return this.size;
+    }
+    const handlers = {
+      click() {
+        return this.size;
+      },
+    };
+    return this.render();
+  }
+  render(): number {
+    return this.size;
+  }
+}
+
+function free(this: Widget) {
+  return this.size;
+}
+"#;
+        let widget: &[&str] = &["Widget"];
+        assert_eq!(
+            member_and_call_refs(code, "src/widget.ts"),
+            member_refs(&[
+                (4, RefType::WritesField, "size", widget),
+                (4, RefType::ReadsField, "size", widget),
+                (5, RefType::MethodCall, "render", widget),
+                (7, RefType::ReadsField, "size", &[]),
+                (11, RefType::ReadsField, "size", &[]),
+                (14, RefType::MethodCall, "render", widget),
+                (17, RefType::ReadsField, "size", widget),
+                (22, RefType::ReadsField, "size", &[]),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_parse_file_typescript_this_classes_follow_extends_and_implements() {
+        let code = r#"class Shape {
+  protected size = 0;
+}
+
+class Square extends Shape implements Drawable, ui.Printable {
+  draw(): void {
+    this.paint(this.size);
+  }
+}
+
+class Tile extends Mixin<Square> {
+  show(): void {
+    this.draw();
+  }
+}
+"#;
+        let square: &[&str] = &["Square", "Shape", "Drawable", "Printable"];
+        assert_eq!(
+            member_and_call_refs(code, "src/shapes.ts"),
+            member_refs(&[
+                (7, RefType::MethodCall, "paint", square),
+                (7, RefType::ReadsField, "size", square),
+                (13, RefType::MethodCall, "draw", &["Tile", "Mixin"]),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_parse_file_javascript_this_references_name_their_class() {
+        let code = r#"class Panel extends ui.View {
+  open() {
+    this.render();
+    return function () {
+      return this.render();
+    };
+  }
+}
+"#;
+        assert_eq!(
+            member_and_call_refs(code, "src/panel.js"),
+            member_refs(&[
+                (1, RefType::ReadsField, "View", &[]),
+                (3, RefType::MethodCall, "render", &["Panel", "View"]),
+                (5, RefType::MethodCall, "render", &[]),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_parse_file_java_this_references_name_their_class() {
+        // `this` names the class, also in a lambda, but not in the body of
+        // an anonymous class.
+        let code = r#"class Widget {
+    private int size;
+
+    Widget(int size) {
+        this.size = size;
+    }
+
+    int grow() {
+        this.size++;
+        Runnable later = () -> this.render();
+        Runnable task = new Runnable() {
+            public void run() {
+                this.run();
+                render();
+            }
+        };
+        Supplier<Integer> supplier = this::render;
+        return render() + other.render();
+    }
+
+    int render() {
+        return size;
+    }
+}
+"#;
+        let widget: &[&str] = &["Widget"];
+        assert_eq!(
+            member_and_call_refs(code, "src/Widget.java"),
+            member_refs(&[
+                (5, RefType::WritesField, "size", widget),
+                (9, RefType::WritesField, "size", widget),
+                (10, RefType::MethodCall, "render", widget),
+                (13, RefType::MethodCall, "run", &[]),
+                (14, RefType::Calls, "render", &[]),
+                (17, RefType::MethodCall, "render", widget),
+                (18, RefType::Calls, "render", &[]),
+                (18, RefType::MethodCall, "render", &[]),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_parse_file_java_this_classes_follow_superclasses_and_interfaces() {
+        let code = r#"class Base extends Root {
+}
+
+class Widget extends Base implements Shape, java.io.Serializable, Comparable<Widget> {
+    void show() {
+        this.paint();
+    }
+}
+
+interface Shape extends Drawable {
+    default void draw() {
+        this.paint();
+    }
+}
+
+enum Kind implements Shape {
+    ONE;
+
+    void use() {
+        this.draw();
+    }
+}
+
+record Point(int x) implements Shape {
+    int twice() {
+        return this.x() * 2;
+    }
+}
+"#;
+        assert_eq!(
+            member_and_call_refs(code, "src/Widget.java"),
+            member_refs(&[
+                (
+                    6,
+                    RefType::MethodCall,
+                    "paint",
+                    &[
+                        "Widget",
+                        "Base",
+                        "Root",
+                        "Shape",
+                        "Drawable",
+                        "Serializable",
+                        "Comparable",
+                    ]
+                ),
+                (12, RefType::MethodCall, "paint", &["Shape", "Drawable"]),
+                (
+                    20,
+                    RefType::MethodCall,
+                    "draw",
+                    &["Kind", "Shape", "Drawable"]
+                ),
+                (
+                    26,
+                    RefType::MethodCall,
+                    "x",
+                    &["Point", "Shape", "Drawable"]
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_parse_file_csharp_this_references_name_their_class() {
+        let code = r#"class Widget : Base, IShape
+{
+    private int size;
+
+    public Widget(int size)
+    {
+        this.size = size;
+    }
+
+    int Grow()
+    {
+        this.size++;
+        Func<int> later = () => this.Render();
+        return Render() + other.Render();
+    }
+
+    int Render() => size;
+}
+
+class Base : Root
+{
+}
+
+struct Point : IShape
+{
+    int X;
+
+    int Twice() => this.X * 2;
+}
+
+record Item(int Id) : Base(Id)
+{
+    int Key() => this.Id;
+}
+"#;
+        let widget: &[&str] = &["Widget", "Base", "Root", "IShape"];
+        assert_eq!(
+            member_and_call_refs(code, "src/Widget.cs"),
+            member_refs(&[
+                (7, RefType::WritesField, "size", widget),
+                (12, RefType::WritesField, "size", widget),
+                (13, RefType::MethodCall, "Render", widget),
+                (14, RefType::Calls, "Render", &[]),
+                (14, RefType::MethodCall, "Render", &[]),
+                (28, RefType::ReadsField, "X", &["Point", "IShape"]),
+                (33, RefType::ReadsField, "Id", &["Item", "Base", "Root"]),
+            ])
         );
     }
 
