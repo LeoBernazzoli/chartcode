@@ -1400,7 +1400,8 @@ fn extract_java_refs(
                     let ref_type = RefType::MethodCall;
                     push_reference_through(refs, file, &name, source, ref_type, classes);
                 } else if !is_builtin(node_text(&name, source), LangStyle::Java) {
-                    push_reference(refs, file, &name, source, RefType::Calls);
+                    let classes = implicit_receiver_classes(receiver);
+                    push_reference_through(refs, file, &name, source, RefType::Calls, classes);
                 }
             }
         }
@@ -1428,6 +1429,16 @@ fn extract_java_refs(
     }
 }
 
+/// The classes that an unqualified Java or C# call, `compute()`, goes
+/// through when `receiver` is around it: it calls a method of the class
+/// of the receiver, as `this.compute()` would, when the class or one of
+/// its base classes has one of that name.
+fn implicit_receiver_classes(receiver: Option<Receiver>) -> Vec<String> {
+    receiver
+        .map(|receiver| vec![receiver.class.to_string()])
+        .unwrap_or_default()
+}
+
 /// Extract the references a C# node makes. An `invocation_expression`
 /// holds the called expression in `function`; a `member_access_expression`
 /// (or a `member_binding_expression`, after `?.`) names the member in
@@ -1447,7 +1458,10 @@ fn extract_csharp_refs(
                 && (ref_type == RefType::MethodCall
                     || !is_builtin(node_text(&name, source), LangStyle::CSharp))
             {
-                let classes = receiver_classes(&function, source, receiver);
+                let classes = match ref_type {
+                    RefType::Calls => implicit_receiver_classes(receiver),
+                    _ => receiver_classes(&function, source, receiver),
+                };
                 push_reference_through(refs, file, &name, source, ref_type, classes);
             }
         }
@@ -3364,8 +3378,8 @@ class Square extends Shape {
 
     #[test]
     fn test_parse_file_java_this_references_name_their_class() {
-        // `this` names the class, also in a lambda, but not in the body of
-        // an anonymous class.
+        // `this` and an unqualified call name the class, also in a lambda,
+        // but not in the body of an anonymous class.
         let code = r#"class Widget {
     private int size;
 
@@ -3401,7 +3415,7 @@ class Square extends Shape {
                 (13, RefType::MethodCall, "run", &[]),
                 (14, RefType::Calls, "render", &[]),
                 (17, RefType::MethodCall, "render", widget),
-                (18, RefType::Calls, "render", &[]),
+                (18, RefType::Calls, "render", widget),
                 (18, RefType::MethodCall, "render", &[]),
             ])
         );
@@ -3516,7 +3530,7 @@ record Item(int Id) : Base(Id)
                 (7, RefType::WritesField, "size", widget),
                 (12, RefType::WritesField, "size", widget),
                 (13, RefType::MethodCall, "Render", widget),
-                (14, RefType::Calls, "Render", &[]),
+                (14, RefType::Calls, "Render", widget),
                 (14, RefType::MethodCall, "Render", &[]),
                 (28, RefType::ReadsField, "X", &["Point", "IShape"]),
                 (33, RefType::ReadsField, "Id", &["Item", "Base", "Root"]),

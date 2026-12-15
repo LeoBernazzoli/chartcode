@@ -2577,6 +2577,8 @@ export class TextChunker {
 
     #[test]
     fn test_bootstrap_links_java_this_members_to_the_enclosing_class() {
+        // `flush` calls `decode` without `this`, which names the method of
+        // its class all the same.
         let code = "\
 package app;
 
@@ -2598,7 +2600,7 @@ public class Decoders {
         }
 
         String[] flush() {
-            return this.decode(\"\");
+            return decode(\"\");
         }
     }
 }
@@ -2665,7 +2667,7 @@ class TextChunker
         return new[] { content };
     }
 
-    public string[] Flush() => this.Decode(\"\");
+    public string[] Flush() => Decode(\"\");
 }
 ";
         assert_eq!(
