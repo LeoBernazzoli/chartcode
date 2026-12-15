@@ -733,9 +733,10 @@ fn namespace_package_submodules(
 }
 
 /// The names in a Python `from package import a, b` statement that can be
-/// modules: those that start with a lowercase letter, since capitalized
-/// names are classes. The names can be in parentheses over several lines,
-/// with comments, or go on after a backslash, and `a as b` names `a`.
+/// modules: those that start with a lowercase letter or `_`, such as
+/// `utils` and the private `_reqs`. Capitalized names are classes. The
+/// names can be in parentheses over several lines, with comments, or go
+/// on after a backslash, and `a as b` names `a`.
 fn imported_module_names(import_text: &str) -> Vec<String> {
     let Some((_, names)) = import_text
         .strip_prefix("from ")
@@ -756,7 +757,7 @@ fn imported_module_names(import_text: &str) -> Vec<String> {
                 .find(|word| !word.is_empty())
         })
         .filter(|name| {
-            name.starts_with(char::is_lowercase)
+            name.starts_with(|c: char| c.is_lowercase() || c == '_')
                 && name.chars().all(|c| c.is_alphanumeric() || c == '_')
         })
         .map(String::from)
@@ -1564,8 +1565,10 @@ mod tests {
         let files = file_set(&[
             "app/commands/inspect.py",
             "app/console.py",
+            "lib/_compat.py",
             "lib/utils/__init__.py",
             "pkg/__init__.py",
+            "pkg/_reqs.py",
             "pkg/console.py",
             "pkg/sub/__init__.py",
         ]);
@@ -1582,6 +1585,8 @@ mod tests {
             submodules("from . import inspect, console"),
             ["pkg/console.py"]
         );
+        // Private modules count too, also only in the package.
+        assert_eq!(submodules("from . import _reqs, _compat"), ["pkg/_reqs.py"]);
 
         // A package at the project root.
         let files = file_set(&["__init__.py", "helpers.py", "lib/helpers.py"]);
@@ -2104,6 +2109,37 @@ class OwnerController {
         );
         assert!(referencing_files(&kg, "Console", "lib/console.py").is_empty());
         assert!(referencing_files(&kg, "Table", "lib/table.py").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_finds_private_submodules() {
+        let dir = tempdir().unwrap();
+        // As in setuptools' `_core_metadata.py`. Two definitions of
+        // `parse_strings`, so that only the import can pick one.
+        let reqs = "def parse_strings(text):\n    return text\n";
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "setuptools/__init__.py",
+                    "def setup(**attrs):\n    return attrs\n",
+                ),
+                ("setuptools/_reqs.py", reqs),
+                ("legacy/_reqs.py", reqs),
+                (
+                    "setuptools/_core_metadata.py",
+                    "from . import _reqs\n\n\ndef requires(dist):\n    return _reqs.parse_strings(dist)\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            referencing_files(&kg, "parse_strings", "setuptools/_reqs.py"),
+            ["setuptools/_core_metadata.py"]
+        );
+        assert!(referencing_files(&kg, "parse_strings", "legacy/_reqs.py").is_empty());
     }
 
     #[test]
