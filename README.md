@@ -222,6 +222,18 @@ and the accuracy benchmark.
   use, is not indexed, and parameters are not fields:
   `Client(timeout=5)` writes `Client.timeout` only if the class has that
   attribute.
+- **Python keyword arguments write fields only in constructor calls.** A
+  call counts as one when its callee, or the last part of a dotted
+  callee, starts with an uppercase letter after any leading underscores
+  (`User(password_hash=...)`, `models.User(...)`, `_PackageInfo(...)`),
+  or is `cls(...)` in a class method. Other keywords name parameters and
+  write nothing, as in `client.get(url, headers=...)` or
+  `@app.get("/", response_model=Item)`. The test goes by name only: the
+  keywords of a function named like a class, such as FastAPI's
+  `Query(...)`, still write fields, while those of `super().__init__(...)`
+  and of a class named in lowercase, such as Pygments' `words`, do not.
+  Keywords shorter than three characters, such as `x` in `Point(x=1)`,
+  are not recorded.
 - **Edits during a session.** After an edit, the PostToolUse hook indexes
   the edited file again, but does not resolve the references of other
   files again. If an edit adds a definition, or changes which definition a
