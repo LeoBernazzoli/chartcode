@@ -199,6 +199,7 @@ fn is_class_like(kind: &str, style: LangStyle) -> bool {
         LangStyle::Python => kind == "class_definition",
         LangStyle::TypeScript | LangStyle::JavaScript => {
             kind == "class_declaration"
+                || kind == "abstract_class_declaration"
                 || kind == "interface_declaration"
                 || kind == "enum_declaration"
         }
@@ -293,7 +294,7 @@ fn extract_entity_universal(
         LangStyle::TypeScript | LangStyle::JavaScript => match kind {
             "function_declaration" => ("Function", true),
             "method_definition" => ("Method", true),
-            "class_declaration" => ("Struct", true),
+            "class_declaration" | "abstract_class_declaration" => ("Struct", true),
             "import_statement" => ("Import", true),
             "interface_declaration" => ("Trait", true),
             "enum_declaration" => ("Enum", true),
@@ -763,7 +764,7 @@ fn js_receiver_within<'a>(
     outer: Option<Receiver<'a>>,
 ) -> Option<Receiver<'a>> {
     match node.kind() {
-        "class_declaration" => this_receiver(node, source),
+        "class_declaration" | "abstract_class_declaration" => this_receiver(node, source),
         "class"
         | "function_declaration"
         | "function_expression"
@@ -960,7 +961,10 @@ fn declared_bases<'a>(
         (LangStyle::Python, "class_definition") => {
             named_children_of(node.child_by_field_name("superclasses"))
         }
-        (LangStyle::TypeScript | LangStyle::JavaScript, "class_declaration") => {
+        (
+            LangStyle::TypeScript | LangStyle::JavaScript,
+            "class_declaration" | "abstract_class_declaration",
+        ) => {
             // JavaScript names the base right in `class_heritage`;
             // TypeScript in an `extends_clause`, followed by an
             // `implements_clause`.
@@ -3297,6 +3301,42 @@ interface Options {
                 ("Options", "Trait", None),
                 ("Options.retry", "Field", Some("Options")),
                 ("count", "Field", None),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_parse_file_typescript_abstract_classes_are_classes() {
+        let code = r#"abstract class Shape {
+  protected size = 0;
+  abstract area(): number;
+  grow(): void {
+    this.size = this.size + 1;
+  }
+}
+
+class Square extends Shape {
+  area(): number {
+    return this.size;
+  }
+}
+"#;
+        assert_eq!(
+            members(code, "src/shapes.ts"),
+            owned(&[
+                ("Shape", "Struct", None),
+                ("Shape.size", "Field", Some("Shape")),
+                ("grow", "Method", Some("Shape")),
+                ("Square", "Struct", None),
+                ("area", "Method", Some("Square")),
+            ])
+        );
+        assert_eq!(
+            member_and_call_refs(code, "src/shapes.ts"),
+            member_refs(&[
+                (5, RefType::WritesField, "size", &["Shape"]),
+                (5, RefType::ReadsField, "size", &["Shape"]),
+                (11, RefType::ReadsField, "size", &["Square", "Shape"]),
             ])
         );
     }
