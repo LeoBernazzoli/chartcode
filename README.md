@@ -60,8 +60,14 @@ flowchart LR
    Python, TypeScript, JavaScript and Rust, including monorepo package
    names and one level of re-exports), then the whole project, but only if
    the name has at least four characters and is defined exactly once
-   there, and for a member access such as `user.save()` only if the
-   receiver or the file names the member's type. Within a scope, the
+   there. Outside its file, a member access such as `user.save()` links to
+   a field or method only of a type that its receiver or its file names: a
+   receiver named after the type (`User` or `user` for `User`,
+   `catalog_item` for `CatalogItem`), or a file that defines the type or
+   names it as a type, in a call or in an import. The exception is a
+   member of a module that the file imports: it still links if no member
+   of a named type is in scope, since a file often holds objects of an
+   imported module's classes without naming them. Within a scope, the
    likeliest kind wins: `response.json()` names
    a method `json` rather than an attribute `json`. Anything still
    ambiguous stays unlinked rather than guessed. An import that several
@@ -97,6 +103,8 @@ What the resolver handles:
 - Keyword-argument writes: `User(password_hash=...)`
 - Kinds of definition: Spring's `view().name(...)` is not a call of a field `name`, and in `public Basket Basket { get; set; }` the type `Basket` is not the property
 - Library members named like a project's, where nothing names the project's type: in setuptools, `"{}".format(...)` does not link to `TarFile.format`, nor `os.path.basename(...)` to `install_egg_info.basename`
+- Members reached through re-exports, only on a type that the receiver or the file names: in fastapi's tests, which import `FastAPI` from `fastapi`, whose `__init__.py` imports from `routing.py`, `response.status_code` does not link to `APIRoute.status_code`; in httpx's tests, `request.headers` links to `Request.headers` rather than `Proxy.headers`
+- Variables named after their type: in eShop, `buyer.IdentityGuid` links to `Buyer.IdentityGuid`
 - Named and wildcard imports: `from models import User`, `from ._exceptions import *`
 - Submodules imported from a package, only from its directory: `from app import views` loads `app/views.py`, and so does `from . import views` in `app/`, also without an `__init__.py`
 - Relative imports, also from parent directories: `from ..models import User`, `import { helper } from '../utils'`
@@ -224,16 +232,24 @@ and the accuracy benchmark.
 - **Project-wide matches can be wrong, or missing.** The last resolution
   step links a use of a name with a single definition in the project, of
   a kind the use can name, even where the code means a library's
-  definition of the same name. A member access links there to a field or
-  method only if its receiver or its file names the member's type, and
-  types are matched by name: in ripgrep, `.clone()` in globset's
-  `glob.rs`, which names globset's own `Error`, links to the method
-  `clone` of ignore's `Error`. A member access stays unlinked there if
-  the file does not name the type that defines the member: in
-  spring-petclinic, `owner.getLastName()` in `OwnerController.java` does
-  not link to `Person.getLastName`, which `Owner` inherits. C# extension
-  methods are not linked there either. This matters most in Java, C# and
-  Go, whose imports are not followed.
+  definition of the same name. This matters most in Java, C# and Go,
+  whose imports are not followed.
+- **Member accesses are matched to types by name.** Outside its file, a
+  member access links to a field or method only of a type that its
+  receiver or its file names, whatever type that name stands for: in
+  ripgrep, `.clone()` in globset's `glob.rs`, which names globset's own
+  `Error`, links to the method `clone` of ignore's `Error`, and in pip,
+  `ssl_context.wrap_bio()` in urllib3, on the standard library's
+  `SSLContext`, links to truststore's. A member that a class inherits
+  stays unlinked if the file names only the subclass: in spring-petclinic,
+  `owner.getLastName()` in `OwnerController.java` does not link to
+  `Person.getLastName`, which `Owner` inherits, and in pip, `self.cmd_opts`
+  in `commands/list.py` does not link to `Command.cmd_opts`, which
+  `ListCommand` inherits through `IndexGroupCommand`. C# extension methods
+  are not linked either. Members of the modules that a file imports are
+  linked even if the file names none of their types, when no member of a
+  named type is in scope: in the cases checked, about half of those links
+  were right.
 - **Kinds follow the syntax.** In Java and C#, a call links only to a
   method, so a C# call through a delegate property is not linked. In
   TypeScript and JavaScript, a member access does not link to a `const`,
