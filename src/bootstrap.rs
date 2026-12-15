@@ -159,6 +159,9 @@ struct IndexedEntity {
     name: String,
     node_type: String,
     file: String,
+    /// The class or other type that the definition is a member of, for a
+    /// field or a method (see [`treesitter::member_owner`]).
+    owner: Option<String>,
 }
 
 fn entity_lookup_keys(name: &str) -> Vec<String> {
@@ -385,6 +388,7 @@ impl Project {
         for reference in &parsed_file.references {
             let target = resolve_reference(
                 &reference.target_name,
+                &reference.receiver_classes,
                 reference.ref_type.target_kinds(language),
                 file,
                 imports,
@@ -428,14 +432,14 @@ impl Definitions {
 
         let mut defs = Definitions::default();
         for (node, path) in others.into_iter().chain(in_file.map(|node| (node, file))) {
-            defs.add(node.id, &node.name, &node.node_type, path);
+            defs.add(node.id, &node.name, &node.node_type, &node.definition, path);
         }
         defs
     }
 
     /// Index a definition under its full and short name. Imports and file
     /// nodes are not candidates for reference resolution.
-    fn add(&mut self, id: NodeId, name: &str, node_type: &str, file: &str) {
+    fn add(&mut self, id: NodeId, name: &str, node_type: &str, definition: &str, file: &str) {
         if node_type == "Import" || node_type == "File" {
             return;
         }
@@ -445,6 +449,7 @@ impl Definitions {
             name: name.to_string(),
             node_type: node_type.to_string(),
             file: file.to_string(),
+            owner: treesitter::member_owner(name, node_type, definition).map(str::to_string),
         });
         self.by_file
             .entry(file.to_string())
@@ -462,19 +467,19 @@ impl Definitions {
         kinds.iter().position(|kind| *kind == node_type)
     }
 
-    /// The one of `candidates`, defined in a file that `in_scope` accepts,
-    /// whose kind comes first in `kinds`; the first of them if several
-    /// have that kind.
+    /// The one of `candidates` that `accept` takes, such as one defined in
+    /// a file in scope, whose kind comes first in `kinds`; the first of
+    /// them if several have that kind.
     fn find(
         &self,
         candidates: &[usize],
         kinds: &[&str],
-        in_scope: impl Fn(&str) -> bool,
+        accept: impl Fn(&IndexedEntity) -> bool,
     ) -> Option<usize> {
         candidates
             .iter()
             .copied()
-            .filter(|&idx| in_scope(&self.entities[idx].file))
+            .filter(|&idx| accept(&self.entities[idx]))
             .filter_map(|idx| Some((self.kind_rank(idx, kinds)?, idx)))
             .min_by_key(|&(rank, _)| rank)
             .map(|(_, idx)| idx)
@@ -501,7 +506,13 @@ fn add_definitions(kg: &mut KnowledgeGraph, parsed_files: &[ParsedCodeFile]) -> 
         let file = parsed_file.path.as_str();
         for entity in &parsed_file.entities {
             if let Ok(node_id) = kg.add_node(code_node(entity, file)) {
-                defs.add(node_id, &entity.name, &entity.entity_type, file);
+                defs.add(
+                    node_id,
+                    &entity.name,
+                    &entity.entity_type,
+                    &entity.definition,
+                    file,
+                );
             }
         }
     }
@@ -589,31 +600,53 @@ fn add_reference_edge(kg: &mut KnowledgeGraph, from: u64, to: u64, relation: &st
 /// Only definitions of one of `kinds`, the kinds the reference can name
 /// (see [`treesitter::RefType::target_kinds`]), are candidates, in every
 /// scope. Within a scope, the kind that comes first in `kinds` wins.
+///
+/// A reference through the receiver of a method, such as `self.x` in
+/// Python, first names a member of the receiver's class, or else of one
+/// of its `receiver_classes` after it, in that order. Each class is
+/// looked up as above, and its members in the file that defines it.
+/// Only if none of them has the member does the reference name whatever
+/// is in scope, as any other reference does.
 fn resolve_reference(
     target_name: &str,
+    receiver_classes: &[String],
     kinds: &[&str],
     file: &str,
     imports: Option<&HashSet<String>>,
     transitive_imports: Option<&HashSet<String>>,
     defs: &Definitions,
 ) -> Option<usize> {
-    let candidates = defs.by_lookup.get(target_name)?;
-    let defined_in = |files: Option<&HashSet<String>>| {
-        let files = files?;
-        defs.find(candidates, kinds, |candidate_file| {
-            files.contains(candidate_file)
+    let in_scope = |name: &str, kinds: &[&str]| {
+        let candidates = defs.by_lookup.get(name)?;
+        let defined_in = |files: Option<&HashSet<String>>| {
+            let files = files?;
+            defs.find(candidates, kinds, |candidate| {
+                files.contains(&candidate.file)
+            })
+        };
+        defs.find(candidates, kinds, |candidate| candidate.file == file)
+            .or_else(|| defined_in(imports))
+            .or_else(|| defined_in(transitive_imports))
+            .or_else(|| {
+                if name.len() >= 4 {
+                    defs.unique(candidates, kinds)
+                } else {
+                    None
+                }
+            })
+    };
+    let member_of = |class: &String| {
+        // Classes are indexed as `Struct`s.
+        let class_file = &defs.entities[in_scope(class, &["Struct"])?].file;
+        let candidates = defs.by_lookup.get(target_name)?;
+        defs.find(candidates, kinds, |candidate| {
+            candidate.owner.as_ref() == Some(class) && &candidate.file == class_file
         })
     };
-    defs.find(candidates, kinds, |candidate_file| candidate_file == file)
-        .or_else(|| defined_in(imports))
-        .or_else(|| defined_in(transitive_imports))
-        .or_else(|| {
-            if target_name.len() >= 4 {
-                defs.unique(candidates, kinds)
-            } else {
-                None
-            }
-        })
+    receiver_classes
+        .iter()
+        .find_map(member_of)
+        .or_else(|| in_scope(target_name, kinds))
 }
 
 /// Definitions that a Python `from module import *` makes visible in a
@@ -2262,6 +2295,158 @@ def run(objects: list) -> None:
                 ["app/build_ext.py", "app/compiler.py"]
             );
         }
+    }
+
+    /// The edges from the node of `file`: relation and target of each,
+    /// sorted, with a method named after its class as a field is
+    /// (`Owner.name`).
+    fn references_from(kg: &KnowledgeGraph, file: &str) -> Vec<(String, String)> {
+        let from = node_in(kg, file, file).unwrap();
+        let mut references: Vec<(String, String)> = kg
+            .edges
+            .iter()
+            .filter(|edge| edge.from == from)
+            .map(|edge| {
+                let target = kg.get_node(edge.to).unwrap();
+                let owner =
+                    treesitter::member_owner(&target.name, &target.node_type, &target.definition);
+                let name = match owner {
+                    Some(owner) if target.node_type == "Method" => {
+                        format!("{owner}.{}", target.name)
+                    }
+                    _ => target.name.clone(),
+                };
+                (edge.relation_type.clone(), name)
+            })
+            .collect();
+        references.sort();
+        references
+    }
+
+    fn named(references: &[(&str, &str)]) -> Vec<(String, String)> {
+        references
+            .iter()
+            .map(|(relation, name)| (relation.to_string(), name.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_bootstrap_links_python_self_attributes_to_the_enclosing_class() {
+        let dir = tempdir().unwrap();
+        // Both classes set `self._buffer` and define `decode`. Only the
+        // second one reads its buffer and calls `decode` through `self`.
+        write_files(
+            dir.path(),
+            &[(
+                "app/decoders.py",
+                "\
+import io
+
+
+class ByteChunker:
+    def __init__(self):
+        self._buffer = io.BytesIO()
+
+    def decode(self, content):
+        return [content]
+
+
+class TextChunker:
+    def __init__(self):
+        self._buffer = io.StringIO()
+
+    def decode(self, content):
+        self._buffer.write(content)
+        return [self._buffer.getvalue()]
+
+    def flush(self):
+        return self.decode(\"\")
+",
+            )],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // Each `self._buffer` is the buffer of the class whose method it is
+        // in, not the first `_buffer` in the file.
+        assert_eq!(
+            references_from(&kg, "app/decoders.py"),
+            named(&[
+                ("calls", "TextChunker.decode"),
+                ("reads", "TextChunker._buffer"),
+                ("writes", "ByteChunker._buffer"),
+                ("writes", "TextChunker._buffer"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_links_python_self_attributes_to_base_classes() {
+        let dir = tempdir().unwrap();
+        // `User` gets `save` and `key` from `Model`, in another module.
+        // `Admin`, in the same module as `User`, has its own.
+        let users = "\
+from app.base import Model
+
+
+class Admin:
+    def __init__(self):
+        self.key = 0
+
+    def save(self):
+        pass
+
+
+class User(Model):
+    def store(self):
+        self.save()
+        return self.key
+";
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "app/base.py",
+                    "\
+class Model:
+    def __init__(self):
+        self.key = None
+
+    def save(self):
+        return self.key
+",
+                ),
+                ("app/users.py", users),
+            ],
+        );
+
+        let mut kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            references_from(&kg, "app/users.py"),
+            named(&[
+                ("calls", "Model.save"),
+                ("reads", "Model.key"),
+                ("uses_type", "Model"),
+                ("writes", "Admin.key"),
+            ])
+        );
+
+        // Once `User` sets `key` itself, `self.key` is its own.
+        let users = users.replace(
+            "class User(Model):\n",
+            "class User(Model):\n    def __init__(self):\n        self.key = \"user\"\n\n",
+        );
+        write_files(dir.path(), &[("app/users.py", &users)]);
+        reindex_file(&mut kg, dir.path(), "app/users.py", &users);
+
+        let references = references_from(&kg, "app/users.py");
+        assert!(references.contains(&("reads".to_string(), "User.key".to_string())));
+        assert!(!references.contains(&("reads".to_string(), "Model.key".to_string())));
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
+        );
     }
 
     const LIB_INDEX_TS: &str = "\
