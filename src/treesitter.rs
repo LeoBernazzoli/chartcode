@@ -1189,29 +1189,33 @@ fn looks_like_python_type_name(name: &str) -> bool {
 /// it constructs a class: one whose callee, a name or the last part of a
 /// dotted name, starts with an uppercase letter after any leading
 /// underscores, as in `Client(timeout=5)`, `_PackageInfo(name=...)` and
-/// `models.User(email=...)`. The keywords of a constructor name its
-/// fields, in a dataclass or a model.
+/// `models.User(email=...)`, or is `cls`, the class in a class method. The
+/// keywords of a constructor name its fields, in a dataclass or a model.
 ///
 /// Any other keyword names a parameter, not a field: those of a function or
 /// method call (`client.get(url, headers=...)`, `json.dumps(data, indent=2)`,
 /// `@app.get("/", response_model=Item)`), and those of a class statement
 /// (`class Base(metaclass=ABCMeta)`).
 fn is_python_constructor_keyword(keyword: &tree_sitter::Node, source: &[u8]) -> bool {
-    let call = keyword
+    let function = keyword
         .parent()
         .filter(|arguments| arguments.kind() == "argument_list")
         .and_then(|arguments| arguments.parent())
-        .filter(|call| call.kind() == "call");
-    let callee = call
-        .and_then(|call| call.child_by_field_name("function"))
-        .and_then(|function| match function.kind() {
-            "identifier" => Some(function),
-            "attribute" => function.child_by_field_name("attribute"),
-            _ => None,
-        });
-    callee.is_some_and(|callee| {
-        looks_like_python_type_name(node_text(&callee, source).trim_start_matches('_'))
-    })
+        .filter(|call| call.kind() == "call")
+        .and_then(|call| call.child_by_field_name("function"));
+    let Some(function) = function else {
+        return false;
+    };
+    let callee = match function.kind() {
+        "identifier" if node_text(&function, source) == "cls" => return true,
+        "identifier" => function,
+        "attribute" => match function.child_by_field_name("attribute") {
+            Some(attribute) => attribute,
+            None => return false,
+        },
+        _ => return false,
+    };
+    looks_like_python_type_name(node_text(&callee, source).trim_start_matches('_'))
 }
 
 fn is_builtin(name: &str, style: LangStyle) -> bool {
@@ -2219,7 +2223,8 @@ class ReadTimeout(TimeoutException):
     #[test]
     fn test_parse_file_python_constructor_keywords_write_fields() {
         // A callee named like a class, after any leading underscores,
-        // constructs one, and its keywords name the fields of the class.
+        // constructs one, and so does `cls` in a class method. Their
+        // keywords name the fields of the class.
         let code = r#"
 from app import models
 
@@ -2228,6 +2233,12 @@ def build():
     info = _PackageInfo(version="1.0")
     admin = models.Admin(role="admin")
     url = URL(scheme="https")
+
+
+class Point:
+    @classmethod
+    def origin(cls):
+        return cls(label="origin")
 "#;
         let (_, refs) = parse_file(code, "app/build.py");
         assert_eq!(
@@ -2238,6 +2249,7 @@ def build():
                 ("version", RefType::WritesField),
                 ("role", RefType::WritesField),
                 ("scheme", RefType::WritesField),
+                ("label", RefType::WritesField),
             ]
         );
     }
