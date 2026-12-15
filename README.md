@@ -215,6 +215,13 @@ and the accuracy benchmark.
   definition, not on which lines.
 - **In Rust, Go and TypeScript, a type's own file counts as a use of it**,
   because the type's name appears in its definition.
+- **Python fields come from the class body and `__init__`.** A class's
+  fields are the names its body declares (`role: str = "member"`) and the
+  attributes its `__init__` assigns (`self.password_hash = ...`). An
+  attribute first set in another method, such as a cache filled on first
+  use, is not indexed, and parameters are not fields:
+  `Client(timeout=5)` writes `Client.timeout` only if the class has that
+  attribute.
 - **Edits during a session.** After an edit, the PostToolUse hook indexes
   the edited file again, but does not resolve the references of other
   files again. If an edit adds a definition, or changes which definition a
