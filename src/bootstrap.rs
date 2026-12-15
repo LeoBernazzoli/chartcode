@@ -5,6 +5,7 @@ use crate::graph::KnowledgeGraph;
 use crate::model::{Node, NodeId, Source};
 use crate::tier::ImportanceTier;
 use crate::treesitter;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -936,30 +937,63 @@ fn resolve_import_to_file(
         }
     }
 
-    // Global suffix search: find any file ending with the module path
-    let suffix_py = format!("{}.py", module_path);
-    let suffix_ts = format!("{}.ts", module_path);
-    let suffix_tsx = format!("{}.tsx", module_path);
-    let suffix_rs = format!("{}.rs", module_path);
-    let suffix_init = format!("{}/__init__.py", module_path); // Python packages
-    let suffix_index_ts = format!("{}/index.ts", module_path); // TS packages
-    let suffix_index_js = format!("{}/index.js", module_path); // JS packages
-    let suffix_mod_rs = format!("{}/mod.rs", module_path); // Rust modules
-    for file in all_files {
-        if file.ends_with(&suffix_py)
-            || file.ends_with(&suffix_ts)
-            || file.ends_with(&suffix_tsx)
-            || file.ends_with(&suffix_rs)
-            || file.ends_with(&suffix_init)
-            || file.ends_with(&suffix_index_ts)
-            || file.ends_with(&suffix_index_js)
-            || file.ends_with(&suffix_mod_rs)
-        {
-            return Some(file.clone());
-        }
-    }
+    // Project-wide search: the files whose path ends with the module path.
+    closest_module_file(&module_path, &current_dir, all_files)
+}
 
-    None
+/// Endings of the files that the project-wide search of
+/// [`resolve_import_to_file`] accepts after a module path: a module file,
+/// or the index file of a package directory.
+const MODULE_FILE_ENDINGS: [&str; 8] = [
+    ".py",
+    ".ts",
+    ".tsx",
+    ".rs",
+    "/__init__.py",
+    "/index.ts",
+    "/index.js",
+    "/mod.rs",
+];
+
+/// The project file that ends with `module_path` and one of
+/// [`MODULE_FILE_ENDINGS`], closest to the directory `from_dir`.
+///
+/// Several files can match, such as two `utils.py`. The one that shares
+/// the most leading directories with `from_dir` wins, then the one in the
+/// fewest directories, then the first in path order. The pick does not
+/// depend on the iteration order of `all_files`, so indexing the same
+/// code twice gives the same graph.
+fn closest_module_file(
+    module_path: &str,
+    from_dir: &str,
+    all_files: &HashSet<String>,
+) -> Option<String> {
+    let suffixes = MODULE_FILE_ENDINGS.map(|ending| format!("{module_path}{ending}"));
+    all_files
+        .iter()
+        .filter(|file| {
+            suffixes
+                .iter()
+                .any(|suffix| file.ends_with(suffix.as_str()))
+        })
+        .min_by_key(|file| {
+            (
+                Reverse(shared_dirs(from_dir, file)),
+                file.matches('/').count(),
+                file.as_str(),
+            )
+        })
+        .cloned()
+}
+
+/// The number of leading directories that the directory `dir` and the
+/// directory of `file` have in common.
+fn shared_dirs(dir: &str, file: &str) -> usize {
+    let file_dir = file.rsplit_once('/').map_or("", |(file_dir, _)| file_dir);
+    dir.split('/')
+        .zip(file_dir.split('/'))
+        .take_while(|(a, b)| !a.is_empty() && a == b)
+        .count()
 }
 
 /// CHANNEL 2: Parse all Claude Code conversations. Deterministic parsing (0 tokens).
@@ -1051,6 +1085,43 @@ mod tests {
         ];
         for (import, module) in cases {
             assert_eq!(extract_module_from_import(import), module, "{import}");
+        }
+    }
+
+    /// `paths` as a set of project files. Each set has new hasher keys, so
+    /// two sets of the same paths usually iterate in different orders.
+    fn file_set(paths: &[&str]) -> HashSet<String> {
+        paths.iter().map(|path| path.to_string()).collect()
+    }
+
+    #[test]
+    fn test_resolve_import_to_file_picks_the_closest_of_several_matches() {
+        let paths = [
+            "app/core/utils.py",
+            "lib/utils.py",
+            "tests/utils/__init__.py",
+            "tools/utils.py",
+        ];
+        // Many sets, so that a pick that depends on iteration order shows.
+        for _ in 0..32 {
+            let files = file_set(&paths);
+            let resolve = |from: &str| resolve_import_to_file("utils", from, &files);
+            // The match with the most directories in common with the
+            // importing file.
+            assert_eq!(
+                resolve("app/api/routes.py").as_deref(),
+                Some("app/core/utils.py")
+            );
+            assert_eq!(
+                resolve("tests/api/test_routes.py").as_deref(),
+                Some("tests/utils/__init__.py")
+            );
+            // None in common: the match in the fewest directories, then the
+            // first in path order.
+            assert_eq!(
+                resolve("scripts/deploy.py").as_deref(),
+                Some("lib/utils.py")
+            );
         }
     }
 
@@ -1244,6 +1315,39 @@ class OwnerController {
             ["packages/app/src/main.ts"]
         );
         assert!(referencing_files(&kg, "shared", "packages/other/src/shared.ts").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_links_to_the_closest_of_two_same_named_modules() {
+        let dir = tempdir().unwrap();
+        // Both `util.rs` define `DecimalFormatter`. `use crate::util` in
+        // hyperlink/mod.rs names the one in its own crate, as in ripgrep.
+        let util = "pub struct DecimalFormatter;\n";
+        let (printer_util, matcher_util) =
+            ("crates/printer/src/util.rs", "crates/matcher/tests/util.rs");
+        let hyperlink = "crates/printer/src/hyperlink/mod.rs";
+        write_files(
+            dir.path(),
+            &[
+                (printer_util, util),
+                (matcher_util, util),
+                (
+                    hyperlink,
+                    "use crate::util::DecimalFormatter;\n\nfn format(f: DecimalFormatter) {}\n",
+                ),
+            ],
+        );
+
+        // Several times: each run iterates over the project files in a
+        // different order.
+        for _ in 0..8 {
+            let kg = indexed_from_scratch(dir.path());
+            let used_by_hyperlink = |util: &str| {
+                referencing_files(&kg, "DecimalFormatter", util).contains(&hyperlink.to_string())
+            };
+            assert!(used_by_hyperlink(printer_util));
+            assert!(!used_by_hyperlink(matcher_util));
+        }
     }
 
     const MODELS_PY: &str = "\
