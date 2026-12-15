@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::{Language, Parser};
 
 /// Detect language from file extension and parse accordingly.
@@ -84,10 +84,32 @@ fn parse_with_style(
         &mut entities,
         &mut references,
         style,
-        None,
+        Scope::default(),
     );
+    if matches!(style, LangStyle::Python) {
+        add_python_base_classes(&root, bytes, &mut references);
+    }
 
     (entities, references)
+}
+
+/// What [`extract_generic`] knows of the code around a node.
+#[derive(Clone, Copy, Default)]
+struct Scope<'a> {
+    /// The type that the node is a member of: the type of a Rust `impl`
+    /// block, or the class or similar type whose body the node is in.
+    parent_type: Option<&'a str>,
+    /// In a Python method: its receiver, also in the functions nested in
+    /// the method (see [`python_receiver_within`]).
+    receiver: Option<PythonReceiver<'a>>,
+}
+
+/// The receiver of a Python method: the name of its first parameter
+/// (`self`, or `cls` in a class method), and the class of the method.
+#[derive(Clone, Copy)]
+struct PythonReceiver<'a> {
+    name: &'a str,
+    class: &'a str,
 }
 
 /// Universal AST walker — extracts entities and references for any supported language.
@@ -98,9 +120,10 @@ fn extract_generic(
     entities: &mut Vec<CodeEntity>,
     refs: &mut Vec<CodeReference>,
     style: LangStyle,
-    parent_type: Option<&str>,
+    scope: Scope,
 ) {
     let kind = node.kind();
+    let parent_type = scope.parent_type;
 
     // ── ENTITY EXTRACTION ──
     match style {
@@ -118,7 +141,7 @@ fn extract_generic(
     match style {
         LangStyle::Java => extract_java_refs(node, source, file, refs),
         LangStyle::CSharp => extract_csharp_refs(node, source, file, refs),
-        _ => extract_ref_universal(node, source, file, refs, style),
+        _ => extract_ref_universal(node, source, file, refs, style, scope.receiver),
     }
 
     // ── RECURSE ──
@@ -138,7 +161,10 @@ fn extract_generic(
                     entities,
                     refs,
                     style,
-                    type_name.as_deref(),
+                    Scope {
+                        parent_type: type_name.as_deref(),
+                        receiver: None,
+                    },
                 );
             }
         }
@@ -148,18 +174,18 @@ fn extract_generic(
     } else {
         parent_type.map(|s| s.to_string())
     };
+    let inner = Scope {
+        parent_type: new_parent.as_deref(),
+        receiver: if matches!(style, LangStyle::Python) {
+            python_receiver_within(node, source, scope.receiver)
+        } else {
+            None
+        },
+    };
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        extract_generic(
-            &child,
-            source,
-            file,
-            entities,
-            refs,
-            style,
-            new_parent.as_deref(),
-        );
+        extract_generic(&child, source, file, entities, refs, style, inner);
     }
 }
 
@@ -418,7 +444,7 @@ fn extract_entity_universal(
     let sig = first_line(node_text(node, source)).trim().to_string();
     let def = if entity_type != "Field" {
         if let Some(t) = parent_type {
-            format!("{}::{} — {}", t, name, sig)
+            member_definition(t, &name, &sig)
         } else {
             sig
         }
@@ -627,13 +653,215 @@ fn collect_receiver_attributes<'a>(
     }
 }
 
+/// [`CodeReference::receiver_classes`] of `access`, a Python attribute
+/// such as `self.x`: the class of `receiver`, if the object of `access` is
+/// that receiver. [`add_python_base_classes`] adds the base classes once
+/// the whole file is read.
+fn python_receiver_classes(
+    access: &tree_sitter::Node,
+    source: &[u8],
+    receiver: Option<PythonReceiver>,
+) -> Vec<String> {
+    receiver
+        .filter(|receiver| {
+            access.child_by_field_name("object").is_some_and(|object| {
+                object.kind() == "identifier" && node_text(&object, source) == receiver.name
+            })
+        })
+        .map(|receiver| vec![receiver.class.to_string()])
+        .unwrap_or_default()
+}
+
+/// The receiver in the children of a Python `node`, given `outer`, the
+/// receiver around it. A method has its own, unless it is a static method;
+/// a function or lambda nested in a method sees the method's, unless it
+/// takes a parameter of the same name.
+fn python_receiver_within<'a>(
+    node: &tree_sitter::Node,
+    source: &'a [u8],
+    outer: Option<PythonReceiver<'a>>,
+) -> Option<PythonReceiver<'a>> {
+    match node.kind() {
+        "function_definition" => {
+            if let Some(class) = python_method_class(node) {
+                if python_is_static_method(node, source) {
+                    return None;
+                }
+                return Some(PythonReceiver {
+                    name: python_first_parameter(node, source)?,
+                    class: node_text(&class.child_by_field_name("name")?, source),
+                });
+            }
+        }
+        "lambda" => {}
+        _ => return outer,
+    }
+    outer.filter(|receiver| !python_binds_parameter(node, receiver.name, source))
+}
+
+/// The class that a Python function is a method of: the class whose
+/// body defines it, possibly under decorators.
+fn python_method_class<'tree>(
+    function: &tree_sitter::Node<'tree>,
+) -> Option<tree_sitter::Node<'tree>> {
+    let mut parent = function.parent()?;
+    if parent.kind() == "decorated_definition" {
+        parent = parent.parent()?;
+    }
+    let class = parent.parent()?;
+    (parent.kind() == "block" && class.kind() == "class_definition").then_some(class)
+}
+
+/// Whether a Python method is a `@staticmethod`, which has no receiver.
+fn python_is_static_method(method: &tree_sitter::Node, source: &[u8]) -> bool {
+    let Some(decorated) = method
+        .parent()
+        .filter(|parent| parent.kind() == "decorated_definition")
+    else {
+        return false;
+    };
+    let mut cursor = decorated.walk();
+    decorated
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "decorator")
+        .any(|decorator| {
+            decorator
+                .named_child(0)
+                .is_some_and(|expression| node_text(&expression, source) == "staticmethod")
+        })
+}
+
+/// Whether a Python function or lambda takes a parameter `name`.
+fn python_binds_parameter(function: &tree_sitter::Node, name: &str, source: &[u8]) -> bool {
+    let Some(parameters) = function.child_by_field_name("parameters") else {
+        return false;
+    };
+    let mut cursor = parameters.walk();
+    parameters
+        .named_children(&mut cursor)
+        .any(|parameter| python_parameter_name(&parameter, source) == Some(name))
+}
+
+/// The name that a Python parameter binds: `x` in `x`, `x: int`, `x=0`,
+/// `x: int = 0`, `*x` and `**x`.
+fn python_parameter_name<'a>(parameter: &tree_sitter::Node, source: &'a [u8]) -> Option<&'a str> {
+    match parameter.kind() {
+        "identifier" => Some(node_text(parameter, source)),
+        "default_parameter" | "typed_default_parameter" => parameter
+            .child_by_field_name("name")
+            .map(|name| node_text(&name, source)),
+        "typed_parameter" | "list_splat_pattern" | "dictionary_splat_pattern" => {
+            python_parameter_name(&parameter.named_child(0)?, source)
+        }
+        _ => None,
+    }
+}
+
+/// Complete the [`CodeReference::receiver_classes`] of the references
+/// that [`python_receiver_classes`] gave a class with the base classes
+/// that the module shows: those its `class` statement names and, for each
+/// base that the module defines too, the bases of that one, and so on.
+fn add_python_base_classes(root: &tree_sitter::Node, source: &[u8], refs: &mut [CodeReference]) {
+    if refs
+        .iter()
+        .all(|reference| reference.receiver_classes.is_empty())
+    {
+        return;
+    }
+    let bases = python_class_bases(root, source);
+    let mut lineages: HashMap<String, Vec<String>> = HashMap::new();
+    for reference in refs.iter_mut() {
+        let Some(class) = reference.receiver_classes.first().cloned() else {
+            continue;
+        };
+        let lineage = lineages
+            .entry(class)
+            .or_insert_with_key(|class| python_class_lineage(class, &bases));
+        reference.receiver_classes.clone_from(lineage);
+    }
+}
+
+/// Each class that a Python module defines, at any depth, with the names
+/// of its base classes in the order its `class` statement gives them (see
+/// [`python_base_name`]). Two classes with the same name share an entry.
+fn python_class_bases<'a>(
+    root: &tree_sitter::Node,
+    source: &'a [u8],
+) -> HashMap<&'a str, Vec<&'a str>> {
+    let mut bases: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.kind() == "class_definition"
+            && let Some(name) = node.child_by_field_name("name")
+        {
+            let class_bases = bases.entry(node_text(&name, source)).or_default();
+            if let Some(superclasses) = node.child_by_field_name("superclasses") {
+                let mut arguments = superclasses.walk();
+                for argument in superclasses.named_children(&mut arguments) {
+                    if let Some(base) = python_base_name(&argument, source)
+                        && !class_bases.contains(&base)
+                    {
+                        class_bases.push(base);
+                    }
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return bases;
+            }
+        }
+    }
+}
+
+/// The name of the base class that an argument of a Python `class`
+/// statement gives: `Base` for `Base`, `module.Base` and `Base[T]`. None
+/// for keyword arguments such as `metaclass=Meta`, and for `*bases`.
+fn python_base_name<'a>(argument: &tree_sitter::Node, source: &'a [u8]) -> Option<&'a str> {
+    match argument.kind() {
+        "identifier" => Some(node_text(argument, source)),
+        "attribute" => argument
+            .child_by_field_name("attribute")
+            .map(|name| node_text(&name, source)),
+        "subscript" => python_base_name(&argument.child_by_field_name("value")?, source),
+        _ => None,
+    }
+}
+
+/// `class` followed by its base classes in `bases`, theirs, and so on,
+/// in the order Python looks for an attribute in them: depth first, from
+/// left to right. Python's order differs from it only when two bases
+/// share a base of their own. A class that comes back is left out, such
+/// as `orig.sdist` in `class sdist(orig.sdist)`, which the name cannot
+/// tell apart from the class itself.
+fn python_class_lineage(class: &str, bases: &HashMap<&str, Vec<&str>>) -> Vec<String> {
+    let mut lineage: Vec<String> = Vec::new();
+    let mut pending = vec![class];
+    while let Some(next) = pending.pop() {
+        if lineage.iter().any(|seen| seen == next) {
+            continue;
+        }
+        lineage.push(next.to_string());
+        if let Some(next_bases) = bases.get(next) {
+            pending.extend(next_bases.iter().rev());
+        }
+    }
+    lineage
+}
+
 /// Extract references for Rust, Python, TypeScript, JavaScript and Go.
+/// `receiver` is the one around `node` in Python code, if any.
 fn extract_ref_universal(
     node: &tree_sitter::Node,
     source: &[u8],
     file: &str,
     refs: &mut Vec<CodeReference>,
     style: LangStyle,
+    receiver: Option<PythonReceiver>,
 ) {
     let kind = node.kind();
 
@@ -665,6 +893,7 @@ fn extract_ref_universal(
                             source_line: node.start_position().row + 1,
                             target_name: name,
                             ref_type: RefType::Calls,
+                            receiver_classes: Vec::new(),
                         });
                     }
                 }
@@ -680,6 +909,7 @@ fn extract_ref_universal(
                             source_line: node.start_position().row + 1,
                             target_name: node_text(&method, source).to_string(),
                             ref_type: RefType::MethodCall,
+                            receiver_classes: python_receiver_classes(&func, source, receiver),
                         });
                     }
                 }
@@ -694,6 +924,7 @@ fn extract_ref_universal(
                             source_line: node.start_position().row + 1,
                             target_name: name.to_string(),
                             ref_type: RefType::Calls,
+                            receiver_classes: Vec::new(),
                         });
                     }
                 }
@@ -756,6 +987,7 @@ fn extract_ref_universal(
                     } else {
                         RefType::ReadsField
                     },
+                    receiver_classes: python_receiver_classes(node, source, receiver),
                 });
             }
         }
@@ -780,6 +1012,7 @@ fn extract_ref_universal(
                 source_line: node.start_position().row + 1,
                 target_name: name,
                 ref_type: RefType::UsesType,
+                receiver_classes: Vec::new(),
             });
         }
     }
@@ -798,6 +1031,7 @@ fn extract_ref_universal(
                     source_line: node.start_position().row + 1,
                     target_name: name,
                     ref_type: RefType::UsesType,
+                    receiver_classes: Vec::new(),
                 });
             }
         }
@@ -814,6 +1048,7 @@ fn extract_ref_universal(
                 source_line: node.start_position().row + 1,
                 target_name: name,
                 ref_type: RefType::WritesField,
+                receiver_classes: Vec::new(),
             });
         }
     }
@@ -850,6 +1085,7 @@ fn extract_ref_universal(
                         source_line: node.start_position().row + 1,
                         target_name: name,
                         ref_type: RefType::UsesType,
+                        receiver_classes: Vec::new(),
                     });
                 }
             }
@@ -865,6 +1101,7 @@ fn extract_ref_universal(
                         source_line: node.start_position().row + 1,
                         target_name: name,
                         ref_type: RefType::UsesType,
+                        receiver_classes: Vec::new(),
                     });
                 }
             }
@@ -882,6 +1119,7 @@ fn extract_ref_universal(
                 source_line: node.start_position().row + 1,
                 target_name: name,
                 ref_type: RefType::UsesType,
+                receiver_classes: Vec::new(),
             });
         }
     }
@@ -898,6 +1136,7 @@ fn extract_ref_universal(
                 source_line: node.start_position().row + 1,
                 target_name: name,
                 ref_type: RefType::UsesType,
+                receiver_classes: Vec::new(),
             });
         }
     }
@@ -1133,6 +1372,7 @@ fn push_reference(
         source_line: name_node.start_position().row + 1,
         target_name: node_text(name_node, source).to_string(),
         ref_type,
+        receiver_classes: Vec::new(),
     });
 }
 
@@ -1371,6 +1611,27 @@ pub struct CodeEntity {
     pub line_end: usize,
 }
 
+/// The definition text of something that the type `owner` defines, such
+/// as a method: `Owner::name — signature`. [`member_owner`] reads it back.
+fn member_definition(owner: &str, name: &str, signature: &str) -> String {
+    format!("{owner}::{name} — {signature}")
+}
+
+/// The type that a field or method is a member of, as this module records
+/// it: `Owner` for a field named `Owner.name`, and for a method whose
+/// definition is `Owner::name — signature` (see [`member_definition`]).
+pub fn member_owner<'a>(name: &'a str, entity_type: &str, definition: &'a str) -> Option<&'a str> {
+    match entity_type {
+        "Field" => name.rsplit_once('.').map(|(owner, _)| owner),
+        "Method" => definition
+            .split_once(" — ")?
+            .0
+            .strip_suffix(name)?
+            .strip_suffix("::"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RefType {
     Calls,
@@ -1483,6 +1744,11 @@ pub struct CodeReference {
     pub source_line: usize,
     pub target_name: String,
     pub ref_type: RefType,
+    /// For a reference through the receiver of a method, such as `self.x`
+    /// in Python: the class of the receiver, then its base classes as far
+    /// as the file shows them, in the order Python looks for an attribute
+    /// in them. Empty for any other reference.
+    pub receiver_classes: Vec<String>,
 }
 
 /// Parse Rust source and return its definitions only (no references).
@@ -1537,6 +1803,7 @@ fn extract_references(
                                 source_line: node.start_position().row + 1,
                                 target_name: node_text(&method_node, source).to_string(),
                                 ref_type: RefType::MethodCall,
+                                receiver_classes: Vec::new(),
                             });
                         }
                     }
@@ -1571,6 +1838,7 @@ fn extract_references(
                                 source_line: node.start_position().row + 1,
                                 target_name: name,
                                 ref_type: RefType::Calls,
+                                receiver_classes: Vec::new(),
                             });
                         }
                     }
@@ -1584,6 +1852,7 @@ fn extract_references(
                                 source_line: node.start_position().row + 1,
                                 target_name: name.to_string(),
                                 ref_type: RefType::Calls,
+                                receiver_classes: Vec::new(),
                             });
                         }
                     }
@@ -1624,6 +1893,7 @@ fn extract_references(
                     } else {
                         RefType::ReadsField
                     },
+                    receiver_classes: Vec::new(),
                 });
             }
         }
@@ -1635,6 +1905,7 @@ fn extract_references(
                     source_line: node.start_position().row + 1,
                     target_name: name,
                     ref_type: RefType::UsesType,
+                    receiver_classes: Vec::new(),
                 });
             }
         }
@@ -1648,6 +1919,7 @@ fn extract_references(
                         source_line: node.start_position().row + 1,
                         target_name: name,
                         ref_type: RefType::WritesField,
+                        receiver_classes: Vec::new(),
                     });
                 }
             }
@@ -1716,7 +1988,7 @@ fn extract_rust_item(
                 let name = node_text(&name_node, source).to_string();
                 let signature = first_line(node_text(node, source)).trim();
                 let (entity_type, definition) = match impl_type {
-                    Some(t) => ("Method", format!("{}::{} — {}", t, name, signature)),
+                    Some(t) => ("Method", member_definition(t, &name, signature)),
                     None => ("Function", signature.to_string()),
                 };
                 entities.push(CodeEntity {
@@ -2409,6 +2681,212 @@ class Settings:
                 ("Outer.inner", "this.inner = Inner()", 14),
                 ("Inner.value", "self.value = 1", 9),
             ])
+        );
+    }
+
+    /// The member references parsed from the Python `code`: line, kind,
+    /// name and receiver classes of each.
+    fn python_member_refs(code: &str) -> Vec<(usize, RefType, String, Vec<String>)> {
+        let (_, refs) = parse_file(code, "app/widgets.py");
+        refs.into_iter()
+            .filter(|r| {
+                matches!(
+                    r.ref_type,
+                    RefType::ReadsField | RefType::WritesField | RefType::MethodCall
+                )
+            })
+            .map(|r| (r.source_line, r.ref_type, r.target_name, r.receiver_classes))
+            .collect()
+    }
+
+    fn member_refs(
+        expected: &[(usize, RefType, &str, &[&str])],
+    ) -> Vec<(usize, RefType, String, Vec<String>)> {
+        expected
+            .iter()
+            .map(|(line, ref_type, name, classes)| {
+                let classes = classes.iter().map(|class| class.to_string()).collect();
+                (*line, ref_type.clone(), name.to_string(), classes)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_parse_file_python_receiver_references_name_their_class() {
+        // Reads, writes and calls through the receiver of a method, `self`
+        // or a class method's `cls`, carry the method's class. Other
+        // receivers, a static method's parameters and a function's do not.
+        let code = r#"class Widget:
+    def __init__(self, parent):
+        self.parent = parent
+        self.size = 0
+
+    def grow(self):
+        self.size += 1
+        self.parent.resize(self.size)
+        return self.render()
+
+    @classmethod
+    def create(cls):
+        return cls.default_size
+
+    @staticmethod
+    def measure(self):
+        return self.size
+
+
+def free(self):
+    return self.size
+"#;
+        let widget: &[&str] = &["Widget"];
+        assert_eq!(
+            python_member_refs(code),
+            member_refs(&[
+                (3, RefType::WritesField, "parent", widget),
+                (4, RefType::WritesField, "size", widget),
+                (7, RefType::WritesField, "size", widget),
+                (8, RefType::MethodCall, "resize", &[]),
+                (8, RefType::ReadsField, "parent", widget),
+                (8, RefType::ReadsField, "size", widget),
+                (9, RefType::MethodCall, "render", widget),
+                (13, RefType::ReadsField, "default_size", widget),
+                (17, RefType::ReadsField, "size", &[]),
+                (21, RefType::ReadsField, "size", &[]),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_parse_file_python_receiver_of_nested_scopes() {
+        // A nested function or lambda sees the method's receiver unless it
+        // takes a parameter of the same name. A method of a nested class
+        // has a receiver of its own, and so does a decorated method.
+        let code = r#"class Outer:
+    def run(self):
+        def inner():
+            return self.a
+        shadow = lambda self: self.b
+        def rebind(*self):
+            return self.c
+        class Inner:
+            def method(self):
+                return self.d
+        return [item for item in self.e]
+
+    @property
+    def total(self):
+        return self.f
+
+    def odd(this, self):
+        return this.g, self.h
+"#;
+        let (outer, inner): (&[&str], &[&str]) = (&["Outer"], &["Inner"]);
+        assert_eq!(
+            python_member_refs(code),
+            member_refs(&[
+                (4, RefType::ReadsField, "a", outer),
+                (5, RefType::ReadsField, "b", &[]),
+                (7, RefType::ReadsField, "c", &[]),
+                (10, RefType::ReadsField, "d", inner),
+                (11, RefType::ReadsField, "e", outer),
+                (15, RefType::ReadsField, "f", outer),
+                (18, RefType::ReadsField, "g", outer),
+                (18, RefType::ReadsField, "h", &[]),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_parse_file_python_receiver_classes_follow_the_bases_in_the_file() {
+        // After the class come its bases, depth first and from left to
+        // right, through the bases that the file defines too. Keyword
+        // arguments are not bases, and a base named like the class itself
+        // cannot be told apart from it.
+        let code = r#"from lib import External
+
+
+class Root:
+    pass
+
+
+class Base(Root, metaclass=Meta):
+    pass
+
+
+class Widget(Base, mixins.Mixin, Generic[T], External):
+    def show(self):
+        return self.visible
+
+
+class sdist(orig.sdist):
+    def run(self):
+        return self.files
+"#;
+        let through_receivers: Vec<_> = python_member_refs(code)
+            .into_iter()
+            .filter(|(_, _, _, classes)| !classes.is_empty())
+            .collect();
+        assert_eq!(
+            through_receivers,
+            member_refs(&[
+                (
+                    14,
+                    RefType::ReadsField,
+                    "visible",
+                    &["Widget", "Base", "Root", "Mixin", "Generic", "External"]
+                ),
+                (19, RefType::ReadsField, "files", &["sdist"]),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_member_owner_reads_how_members_are_recorded() {
+        let code = r#"class User:
+    role = "admin"
+
+    def __init__(self, name):
+        self.name = name
+
+    def rename(self, name):
+        def check(value):
+            return value
+        self.name = check(name)
+
+
+def rename(user):
+    pass
+"#;
+        let (entities, _) = parse_file(code, "app/models.py");
+        let owners: Vec<(&str, &str, Option<&str>)> = entities
+            .iter()
+            .filter(|e| e.entity_type != "Import")
+            .map(|e| {
+                let owner = member_owner(&e.name, &e.entity_type, &e.definition);
+                (e.name.as_str(), e.entity_type.as_str(), owner)
+            })
+            .collect();
+        // A function nested in a method is recorded as a method of the
+        // class, as `rename` is.
+        assert_eq!(
+            owners,
+            [
+                ("User", "Struct", None),
+                ("User.name", "Field", Some("User")),
+                ("User.role", "Field", Some("User")),
+                ("__init__", "Method", Some("User")),
+                ("rename", "Method", Some("User")),
+                ("check", "Method", Some("User")),
+                ("rename", "Function", None),
+            ]
+        );
+
+        let rust = "impl Node {\n    pub fn new() -> Self { Node }\n}\n";
+        let (entities, _) = parse_file(rust, "src/model.rs");
+        let new = entities.iter().find(|e| e.name == "new").unwrap();
+        assert_eq!(
+            member_owner(&new.name, "Method", &new.definition),
+            Some("Node")
         );
     }
 

@@ -512,6 +512,7 @@ impl KnowledgeGraph {
                     source_line: 0, // edges do not record line numbers
                     target_name: target.name.clone(),
                     ref_type: crate::treesitter::RefType::from_relation_type(&edge.relation_type),
+                    receiver_classes: Vec::new(),
                 }),
                 _ => None,
             })
