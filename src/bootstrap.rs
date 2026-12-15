@@ -287,7 +287,7 @@ pub fn reindex_file(kg: &mut KnowledgeGraph, base_dir: &Path, file: &str, source
     let entity_ids: Vec<NodeId> = ids.into_iter().flatten().collect();
 
     let project = Project::from_graph(kg, base_dir, file, &entity_ids);
-    let scopes = ReindexScopes::new(&project, file, recorded_imports(kg));
+    let scopes = ReindexScopes::new(&project, recorded_imports(kg));
     project.add_reference_edges(kg, &parsed, file_node_id, &scopes);
     parsed.entities.len()
 }
@@ -342,53 +342,65 @@ impl Scopes for ImportMaps {
 }
 
 /// The scopes for indexing one file again, as `init` finds them, from the
-/// import statements that the graph records: the file's own up front, the
-/// others' the first time one is needed.
+/// import statements that the graph records. Each is worked out the first
+/// time it is needed: the file's own, and those of the modules that define
+/// base classes of its classes.
 struct ReindexScopes<'a> {
     project: &'a Project,
-    file: &'a str,
     /// File -> its import statements.
     statements: HashMap<String, Vec<String>>,
-    own: ImportMaps,
-    others: OnceCell<ImportMaps>,
+    /// Project file -> its scope.
+    scopes: HashMap<&'a str, LazyScope>,
+}
+
+#[derive(Default)]
+struct LazyScope {
+    imports: OnceCell<HashSet<String>>,
+    transitive: OnceCell<HashSet<String>>,
 }
 
 impl<'a> ReindexScopes<'a> {
-    fn new(project: &'a Project, file: &'a str, statements: HashMap<String, Vec<String>>) -> Self {
-        let resolve = |file: &str| {
-            let imports = statements.get(file).map(Vec::as_slice);
-            project.resolve_imports(file, imports.unwrap_or_default())
-        };
-        let imports = resolve(file);
-        let transitive: HashSet<String> = imports.iter().flat_map(|f| resolve(f)).collect();
-        let own = ImportMaps {
-            imports: HashMap::from([(file.to_string(), imports)]),
-            transitive: HashMap::from([(file.to_string(), transitive)]),
-        };
+    fn new(project: &'a Project, statements: HashMap<String, Vec<String>>) -> Self {
+        let scopes = project
+            .files
+            .iter()
+            .map(|file| (file.as_str(), LazyScope::default()))
+            .collect();
         ReindexScopes {
             project,
-            file,
             statements,
-            own,
-            others: OnceCell::new(),
+            scopes,
         }
+    }
+
+    /// The project files that the imports of `file` load.
+    fn imports(&self, file: &str) -> Option<&HashSet<String>> {
+        let scope = self.scopes.get(file)?;
+        Some(scope.imports.get_or_init(|| {
+            let statements = self.statements.get(file).map(Vec::as_slice);
+            self.project
+                .resolve_imports(file, statements.unwrap_or_default())
+        }))
     }
 }
 
 impl Scopes for ReindexScopes<'_> {
     fn of(&self, file: &str) -> FileScope<'_> {
-        if file == self.file {
-            return self.own.of(file);
-        }
-        self.others
-            .get_or_init(|| {
-                let statements = self
-                    .statements
-                    .iter()
-                    .map(|(file, statements)| (file.as_str(), statements.as_slice()));
-                ImportMaps::new(self.project, statements)
+        let transitive = self.scopes.get(file).map(|scope| {
+            scope.transitive.get_or_init(|| {
+                self.imports(file)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|imported| self.imports(imported))
+                    .flatten()
+                    .cloned()
+                    .collect()
             })
-            .of(file)
+        });
+        FileScope {
+            imports: self.imports(file),
+            transitive,
+        }
     }
 }
 
