@@ -1647,4 +1647,39 @@ namespace Demo
         );
         assert_eq!(references_to_entity(&kg, "Compute"), [from_user("calls")]);
     }
+
+    #[test]
+    fn test_bootstrap_links_uses_of_records_and_structs() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("Point.java", "record Point(int x, int y) {}\n"),
+                (
+                    "Plot.java",
+                    "class Plot {\n    Point origin() { return new Point(0, 0); }\n}\n",
+                ),
+                (
+                    "Shapes.cs",
+                    "public struct Size\n{\n    public int Width;\n}\n\n\
+                     public record Label(string Text);\n",
+                ),
+                (
+                    "Canvas.cs",
+                    "class Canvas\n{\n    int Area(Size size, Label label) => size.Width;\n}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        let uses_type = |file: &str| [(file.to_string(), "uses_type".to_string())];
+        assert_eq!(references_to_entity(&kg, "Point"), uses_type("Plot.java"));
+        assert_eq!(references_to_entity(&kg, "Size"), uses_type("Canvas.cs"));
+        assert_eq!(references_to_entity(&kg, "Label"), uses_type("Canvas.cs"));
+        assert_eq!(
+            references_to_entity(&kg, "Size.Width"),
+            [("Canvas.cs".to_string(), "reads".to_string())]
+        );
+    }
 }

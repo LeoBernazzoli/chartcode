@@ -174,10 +174,18 @@ fn is_class_like(kind: &str, style: LangStyle) -> bool {
                 || kind == "interface_declaration"
                 || kind == "enum_declaration"
         }
-        LangStyle::Java | LangStyle::CSharp => {
+        LangStyle::Java => {
             kind == "class_declaration"
                 || kind == "interface_declaration"
                 || kind == "enum_declaration"
+                || kind == "record_declaration"
+        }
+        LangStyle::CSharp => {
+            kind == "class_declaration"
+                || kind == "interface_declaration"
+                || kind == "enum_declaration"
+                || kind == "record_declaration"
+                || kind == "struct_declaration"
         }
         LangStyle::Go => kind == "type_declaration",
         LangStyle::Rust => false,
@@ -312,7 +320,7 @@ fn extract_entity_universal(
         },
         LangStyle::Java => match kind {
             "method_declaration" => ("Method", true),
-            "class_declaration" => ("Struct", true),
+            "class_declaration" | "record_declaration" => ("Struct", true),
             "interface_declaration" => ("Trait", true),
             "enum_declaration" => ("Enum", true),
             "import_declaration" => ("Import", true),
@@ -321,7 +329,8 @@ fn extract_entity_universal(
         },
         LangStyle::CSharp => match kind {
             "method_declaration" => ("Method", true),
-            "class_declaration" => ("Struct", true),
+            // `record` covers `record class` and `record struct` too.
+            "class_declaration" | "record_declaration" | "struct_declaration" => ("Struct", true),
             "interface_declaration" => ("Trait", true),
             "enum_declaration" => ("Enum", true),
             "using_directive" => ("Import", true),
@@ -2467,6 +2476,80 @@ class Cart : Basket, ICheckout
                 "Stock",
             ]
         );
+    }
+
+    /// Kind and name of each definition in `entities` other than imports,
+    /// in source order.
+    fn definitions_of(entities: &[CodeEntity]) -> Vec<(&str, &str)> {
+        entities
+            .iter()
+            .filter(|e| e.entity_type != "Import")
+            .map(|e| (e.entity_type.as_str(), e.name.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn test_parse_file_java_record_and_its_members() {
+        let code = r#"
+public record Point(int x, int y) implements Shape {
+    static final Point ORIGIN = new Point(0, 0);
+
+    double length() {
+        return Math.sqrt(x * x + y * y);
+    }
+}
+"#;
+        let (entities, _) = parse_file(code, "Point.java");
+        assert_eq!(
+            definitions_of(&entities),
+            [
+                ("Struct", "Point"),
+                ("Field", "Point.ORIGIN"),
+                ("Method", "length"),
+            ]
+        );
+        let length = entities.iter().find(|e| e.name == "length").unwrap();
+        assert!(length.definition.starts_with("Point::length"), "{length:?}");
+    }
+
+    #[test]
+    fn test_parse_file_csharp_structs_and_records_with_their_members() {
+        let code = r#"
+namespace Demo;
+
+public readonly struct Point
+{
+    public int X;
+    public int Y { get; init; }
+
+    public double Length() => Math.Sqrt(X * X + Y * Y);
+}
+
+public record Store
+{
+    public string Name { get; set; }
+}
+
+public record CatalogItem(int Id, string Name);
+
+public record struct Money(decimal Amount);
+"#;
+        let (entities, _) = parse_file(code, "Shapes.cs");
+        assert_eq!(
+            definitions_of(&entities),
+            [
+                ("Struct", "Point"),
+                ("Field", "Point.X"),
+                ("Field", "Point.Y"),
+                ("Method", "Length"),
+                ("Struct", "Store"),
+                ("Field", "Store.Name"),
+                ("Struct", "CatalogItem"),
+                ("Struct", "Money"),
+            ]
+        );
+        let length = entities.iter().find(|e| e.name == "Length").unwrap();
+        assert!(length.definition.starts_with("Point::Length"), "{length:?}");
     }
 
     #[test]
