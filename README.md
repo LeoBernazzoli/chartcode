@@ -58,6 +58,9 @@ flowchart LR
    package names and one level of re-exports), then the whole project, but
    only if the name has at least four characters and is defined exactly
    once there. Anything still ambiguous stays unlinked rather than guessed.
+   An import that several files could satisfy, such as two `utils.py`,
+   goes to the one nearest the importing file, and files are read in name
+   order, so indexing the same commit twice gives the same graph.
    Indexing tRPC (940 files) takes about half a second on an Apple M6.
 2. **Rules.** `init` also writes `.claude/rules/`: a project map and the
    recorded decisions, which load in every session, and a rule for each
@@ -195,8 +198,11 @@ and the accuracy benchmark.
   and generated code can be missed. Rust paths such as `Edge::new()` and
   Java or C# static calls such as `Widget.create()` do not count as uses
   of `Edge` or `Widget`. If several files define a name and none of them
-  is in scope, no edge is created. Java, C# and Go imports are not
-  followed, so in those languages only the same file is in scope.
+  is in scope, no edge is created; if two of them are in scope, the
+  reference links only to the first in path order. Java, C# and Go
+  imports are not followed, so in those languages only the same file is
+  in scope. Rust paths into another crate of a workspace, such as
+  `use ignore::gitignore::Gitignore`, are not followed either.
 - **Project-wide matches can be wrong.** The last resolution step links
   any use of a name with a single definition in the project, even where
   the code means a library member of the same name. In spring-petclinic,
