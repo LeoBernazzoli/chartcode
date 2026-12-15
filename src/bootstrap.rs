@@ -343,6 +343,10 @@ impl Project {
                 if let Some(resolved) = resolve_import(&module_name, file, &self.files) {
                     imported_files.extend(imported_submodules(imp, &resolved, &self.files));
                     imported_files.insert(resolved);
+                } else {
+                    let submodules =
+                        namespace_package_submodules(imp, &module_name, file, &self.files);
+                    imported_files.extend(submodules);
                 }
             }
         }
@@ -671,44 +675,85 @@ fn build_import_map(
 /// Submodules named in `from package import a, b` when `package` resolved
 /// to its `__init__.py` or `index` file: `from rest_framework import
 /// serializers` also imports `rest_framework/serializers.py`.
+///
+/// A submodule is in the package's directory, which can be the project
+/// root: `a` is `package/a.py` or `package/a/__init__.py`, where `from .a
+/// import ...` in `__init__.py` would find it. If neither file is there,
+/// `a` is a name that `__init__.py` defines, such as a function, and no
+/// file is looked for elsewhere: an `a.py` in another directory is
+/// another module.
 fn imported_submodules(
     import_text: &str,
     package_file: &str,
     all_files: &HashSet<String>,
 ) -> Vec<String> {
-    let first_line = import_text.lines().next().unwrap_or("");
-    if !first_line.contains(" import ") || first_line.starts_with("import ") {
-        return Vec::new();
-    }
     let is_package_index = ["__init__.py", "index.ts", "index.js"]
         .iter()
         .any(|index| package_file.ends_with(index));
+    if !is_package_index {
+        return Vec::new();
+    }
     let package_dir = Path::new(package_file)
         .parent()
         .map(|dir| normalize_code_path(&dir.to_string_lossy()))
         .unwrap_or_default();
-    if !is_package_index || package_dir.is_empty() {
+    imported_module_names(import_text)
+        .into_iter()
+        .filter_map(|name| resolve_relative_import(&format!(".{name}"), &package_dir, all_files))
+        .collect()
+}
+
+/// Submodules named in a Python `from . import a, b`, `from .. import a`
+/// or `from .sub import a` in `file` when the package, `module_name`,
+/// resolved to no file: it can be a namespace package, a directory without
+/// `__init__.py`. In the distutils that setuptools vendors, `from . import
+/// base` in `compilers/C/unix.py` imports `compilers/C/base.py`.
+///
+/// Each name is looked up as the relative module it is, such as `.a`,
+/// `..a` or `.sub.a`, which names one place.
+fn namespace_package_submodules(
+    import_text: &str,
+    module_name: &str,
+    file: &str,
+    all_files: &HashSet<String>,
+) -> Vec<String> {
+    if !file.ends_with(".py") || !module_name.starts_with('.') {
         return Vec::new();
     }
+    let current_dir = Path::new(file)
+        .parent()
+        .map(|dir| normalize_code_path(&dir.to_string_lossy()))
+        .unwrap_or_default();
+    // `.` and `..` already end with the dot before a name, `.sub` does not.
+    let separator = if module_name.ends_with('.') { "" } else { "." };
+    imported_module_names(import_text)
+        .into_iter()
+        .filter_map(|name| {
+            let submodule = format!("{module_name}{separator}{name}");
+            resolve_relative_import(&submodule, &current_dir, all_files)
+        })
+        .collect()
+}
 
+/// The names in a `from package import a, b` statement that can be
+/// modules: those that start with a lowercase letter, since capitalized
+/// names are classes. Only the first line of the statement is read.
+fn imported_module_names(import_text: &str) -> Vec<&str> {
+    let first_line = import_text.lines().next().unwrap_or("");
+    if !first_line.contains(" import ") || first_line.starts_with("import ") {
+        return Vec::new();
+    }
     let names = first_line.split(" import ").last().unwrap_or("");
     names
         .split(',')
-        .filter_map(|part| {
-            let name = part
-                .split_whitespace()
+        .map(|part| {
+            part.split_whitespace()
                 .next()
                 .unwrap_or("")
                 .trim_matches('(')
-                .trim();
-            // Lowercase names are modules; capitalized ones are classes.
-            let is_module = name.chars().next().is_some_and(|c| c.is_lowercase());
-            if is_module {
-                resolve_import_to_file(name, package_file, all_files)
-            } else {
-                None
-            }
+                .trim()
         })
+        .filter(|name| name.chars().next().is_some_and(|c| c.is_lowercase()))
         .collect()
 }
 
@@ -1040,9 +1085,12 @@ fn resolve_import_to_file(
 ///
 /// The path is read with POSIX semantics (see [`relative_import_steps`]):
 /// from `src/sub`, `../utils` is `src/utils` and `../../utils` is `utils`.
-/// It is tried as a module file with each extension, then as a directory
-/// with an index file. A path that ends at a directory, such as `..` or
-/// the `.` of Python's `from . import x`, is tried only as a directory.
+/// It is tried as written, since Node, Deno and Bun load `./legacy.js`
+/// and `./router.ts` as they are; then as the TypeScript source of a
+/// JavaScript file (see [`typescript_sources`]); then as a module file
+/// with each extension; then as a directory with an index file. A path
+/// that ends at a directory, such as `..` or the `.` of Python's
+/// `from . import x`, is tried only as a directory.
 ///
 /// Unlike a bare module, a relative import is not looked for anywhere else
 /// in the project: it names one place, and a file with the same name
@@ -1070,12 +1118,13 @@ fn resolve_relative_import(
     let path = dirs.join("/");
     let names_directory = matches!(steps.last(), None | Some(&("" | "." | "..")));
 
-    let module_files = [
+    let extensions = [
         ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".cs",
-    ]
-    .iter()
-    .filter(|_| !names_directory)
-    .map(|ext| format!("{path}{ext}"));
+    ];
+    let module_files = std::iter::once(path.clone())
+        .chain(typescript_sources(&path))
+        .chain(extensions.iter().map(|ext| format!("{path}{ext}")))
+        .filter(|_| !names_directory);
     let index_files = ["index.ts", "index.js", "index.tsx", "__init__.py", "mod.rs"]
         .iter()
         .map(|index| {
@@ -1088,6 +1137,22 @@ fn resolve_relative_import(
     module_files
         .chain(index_files)
         .find(|candidate| all_files.contains(candidate))
+}
+
+/// The TypeScript files that compile to the JavaScript file at `path`,
+/// in the order TypeScript looks for them: `x.ts` and `x.tsx` for `x.js`,
+/// and `x.tsx` for `x.jsx`, which a `.tsx` file compiles to when its JSX
+/// is kept. An ES module names the file it imports as it will be at run
+/// time, so `import { db } from './db.js'` loads db.ts.
+fn typescript_sources(path: &str) -> Vec<String> {
+    let (stem, sources): (&str, &[&str]) = if let Some(stem) = path.strip_suffix(".js") {
+        (stem, &[".ts", ".tsx"])
+    } else if let Some(stem) = path.strip_suffix(".jsx") {
+        (stem, &[".tsx"])
+    } else {
+        return Vec::new();
+    };
+    sources.iter().map(|ext| format!("{stem}{ext}")).collect()
 }
 
 /// The steps of the path that a relative import names: directory names,
@@ -1395,6 +1460,59 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_import_to_file_takes_a_relative_path_with_its_extension() {
+        let files = file_set(&[
+            "scripts/build.js",
+            "scripts/build.ts",
+            "src/legacy.js",
+            "src/router.ts",
+            "src/utils.js",
+            "src/utils.ts",
+        ]);
+        assert_resolves(
+            &files,
+            &[
+                // The file the path names, as Node, Deno and Bun load it.
+                ("./legacy.js", "src/main.js", Some("src/legacy.js")),
+                ("./router.ts", "src/main.ts", Some("src/router.ts")),
+                ("../src/legacy.js", "scripts/run.js", Some("src/legacy.js")),
+                // The file as written, also when another file has its stem.
+                ("./build.ts", "scripts/run.js", Some("scripts/build.ts")),
+                ("./utils.js", "src/main.js", Some("src/utils.js")),
+                // Without an extension, as before.
+                ("./utils", "src/main.ts", Some("src/utils.ts")),
+                ("./missing.ts", "src/main.ts", None),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_resolve_import_to_file_finds_typescript_sources_of_javascript_paths() {
+        let files = file_set(&[
+            "src/App.tsx",
+            "src/Button.tsx",
+            "src/db.ts",
+            "src/lib/index.ts",
+            "src/sub/trpc.ts",
+        ]);
+        assert_resolves(
+            &files,
+            &[
+                // An ES module imports a TypeScript file by the name of the
+                // JavaScript file it compiles to, as in tRPC's examples.
+                ("./db.js", "src/main.ts", Some("src/db.ts")),
+                ("./trpc.js", "src/sub/a.ts", Some("src/sub/trpc.ts")),
+                ("../db.js", "src/sub/a.ts", Some("src/db.ts")),
+                ("./lib/index.js", "src/main.ts", Some("src/lib/index.ts")),
+                ("./App.js", "src/main.tsx", Some("src/App.tsx")),
+                // `.jsx`: a `.tsx` file whose JSX the compiler keeps.
+                ("./Button.jsx", "src/main.tsx", Some("src/Button.tsx")),
+                ("./missing.js", "src/main.ts", None),
+            ],
+        );
+    }
+
+    #[test]
     fn test_resolve_import_to_file_counts_python_relative_dots() {
         let files = file_set(&[
             "lib/models.py",
@@ -1497,6 +1615,83 @@ mod tests {
                 (".sub.models", "pkg/views.py", None),
             ],
         );
+    }
+
+    #[test]
+    fn test_imported_submodules_are_looked_for_only_in_the_package() {
+        let files = file_set(&[
+            "app/commands/inspect.py",
+            "app/console.py",
+            "lib/utils/__init__.py",
+            "pkg/__init__.py",
+            "pkg/console.py",
+            "pkg/sub/__init__.py",
+        ]);
+        let submodules = |import: &str| imported_submodules(import, "pkg/__init__.py", &files);
+        // A module and a subpackage of `pkg`, not the `console.py` elsewhere.
+        assert_eq!(
+            submodules("from pkg import console, sub"),
+            ["pkg/console.py", "pkg/sub/__init__.py"]
+        );
+        // Names that `pkg/__init__.py` defines. The files with the same
+        // names elsewhere are other modules.
+        assert!(submodules("from pkg import inspect, utils").is_empty());
+        assert_eq!(
+            submodules("from . import inspect, console"),
+            ["pkg/console.py"]
+        );
+
+        // A package at the project root.
+        let files = file_set(&["__init__.py", "helpers.py", "lib/helpers.py"]);
+        assert_eq!(
+            imported_submodules("from . import helpers", "__init__.py", &files),
+            ["helpers.py"]
+        );
+    }
+
+    #[test]
+    fn test_namespace_package_submodules_are_looked_for_where_the_import_says() {
+        // No `__init__.py`: each directory is a namespace package, as in
+        // setuptools' `distutils/compilers`.
+        let files = file_set(&[
+            "ccompiler.py",
+            "compilers/C/base.py",
+            "compilers/C/tests/test_unix.py",
+            "compilers/C/unix.py",
+            "compilers/errors.py",
+            "compilers/platform/macos.py",
+            "errors.py",
+        ]);
+        let submodules = |import: &str, file: &str| {
+            let module = extract_module_from_import(import);
+            namespace_package_submodules(import, &module, file, &files)
+        };
+        let test_unix = "compilers/C/tests/test_unix.py";
+        assert_eq!(
+            submodules("from . import base", "compilers/C/unix.py"),
+            ["compilers/C/base.py"]
+        );
+        assert_eq!(
+            submodules("from .. import base, unix", test_unix),
+            ["compilers/C/base.py", "compilers/C/unix.py"]
+        );
+        assert_eq!(
+            submodules("from ... import errors", test_unix),
+            ["compilers/errors.py"]
+        );
+        assert_eq!(
+            submodules("from ..platform import macos", "compilers/C/unix.py"),
+            ["compilers/platform/macos.py"]
+        );
+        assert_eq!(
+            submodules("from .compilers.C import base", "ccompiler.py"),
+            ["compilers/C/base.py"]
+        );
+        // No `compilers/C/errors.py`: the files elsewhere are other modules.
+        assert!(submodules("from . import errors", "compilers/C/unix.py").is_empty());
+        // Only relative Python imports name a namespace package.
+        assert!(submodules("from compilers.C import base", "ccompiler.py").is_empty());
+        assert!(submodules("import { base } from './compilers/C'", "ccompiler.ts").is_empty());
     }
 
     #[test]
@@ -1871,6 +2066,69 @@ class OwnerController {
     }
 
     #[test]
+    fn test_bootstrap_looks_for_imported_submodules_only_in_the_package() {
+        let dir = tempdir().unwrap();
+        // As in pip: `inspect` is a function that rich's `__init__.py`
+        // defines, and `commands/inspect.py` is another module. Two
+        // definitions of each name, so that only the imports can pick one.
+        let console = "class Console:\n    pass\n";
+        let command = |class: &str| format!("class {class}:\n    def run(self):\n        pass\n");
+        write_files(
+            dir.path(),
+            &[
+                ("rich/__init__.py", "def inspect(obj):\n    return obj\n"),
+                ("rich/console.py", console),
+                ("lib/console.py", console),
+                (
+                    "rich/diagnose.py",
+                    "from rich import console, inspect\n\n\n\
+                     def report(command):\n    inspect(console.Console())\n    command.run()\n",
+                ),
+                ("commands/inspect.py", &command("InspectCommand")),
+                ("commands/install.py", &command("InstallCommand")),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            referencing_files(&kg, "Console", "rich/console.py"),
+            ["rich/diagnose.py"]
+        );
+        assert!(referencing_files(&kg, "Console", "lib/console.py").is_empty());
+        // diagnose.py imports no `run`.
+        assert!(referencing_files(&kg, "run", "commands/inspect.py").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_finds_submodules_of_namespace_packages() {
+        let dir = tempdir().unwrap();
+        // As in setuptools' `distutils/compilers`, whose directories have
+        // no `__init__.py`. Two `Compiler` classes, so that only the import
+        // can pick one.
+        let compiler = "class Compiler:\n    pass\n";
+        write_files(
+            dir.path(),
+            &[
+                ("compilers/C/base.py", compiler),
+                ("legacy/base.py", compiler),
+                (
+                    "compilers/C/unix.py",
+                    "from . import base\n\n\nclass UnixCompiler(base.Compiler):\n    pass\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            referencing_files(&kg, "Compiler", "compilers/C/base.py"),
+            ["compilers/C/unix.py"]
+        );
+        assert!(referencing_files(&kg, "Compiler", "legacy/base.py").is_empty());
+    }
+
+    #[test]
     fn test_bootstrap_resolves_parent_relative_imports() {
         let dir = tempdir().unwrap();
         // Two definitions of each name, so that only the import can pick
@@ -1916,6 +2174,64 @@ class OwnerController {
         assert!(referencing_files(&kg, "User", "lib/models.py").is_empty());
     }
 
+    #[test]
+    fn test_bootstrap_resolves_imports_that_name_the_javascript_file() {
+        let dir = tempdir().unwrap();
+        // The server imports db.ts, trpc.ts and render.tsx by the names of
+        // the JavaScript files they compile to, as tRPC's examples do. Each
+        // name is defined twice, so that only the import can pick the
+        // right one.
+        let get_user = "export function getUser() {}\n";
+        let router = "export function router() {}\n";
+        let render = "export function render() {}\n";
+        let helper = "export function helper() {}\n";
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/server/index.ts",
+                    "import { getUser } from './db.js';\n\
+                     import { router } from '../trpc.js';\n\
+                     import { render } from '../ui/render.jsx';\n\
+                     \n\
+                     getUser();\nrouter();\nrender();\n",
+                ),
+                ("src/server/db.ts", get_user),
+                ("src/trpc.ts", router),
+                ("src/ui/render.tsx", render),
+                ("lib/db.ts", get_user),
+                ("lib/trpc.ts", router),
+                ("lib/render.tsx", render),
+                // A JavaScript file imported by its own name.
+                (
+                    "scripts/main.js",
+                    "import { helper } from './helper.js';\n\nhelper();\n",
+                ),
+                ("scripts/helper.js", helper),
+                ("lib/helper.js", helper),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        for (name, file, user) in [
+            ("getUser", "src/server/db.ts", "src/server/index.ts"),
+            ("router", "src/trpc.ts", "src/server/index.ts"),
+            ("render", "src/ui/render.tsx", "src/server/index.ts"),
+            ("helper", "scripts/helper.js", "scripts/main.js"),
+        ] {
+            assert_eq!(referencing_files(&kg, name, file), [user], "{file}");
+        }
+        for (name, file) in [
+            ("getUser", "lib/db.ts"),
+            ("router", "lib/trpc.ts"),
+            ("render", "lib/render.tsx"),
+            ("helper", "lib/helper.js"),
+        ] {
+            assert!(referencing_files(&kg, name, file).is_empty(), "{file}");
+        }
+    }
+
     const MODELS_PY: &str = "\
 class User:
     def __init__(self, email: str, password_hash: str):
@@ -1956,7 +2272,11 @@ def check_password(user: User, password: str) -> bool:
         // Rename `make_user` and give `User` a new field.
         let models = MODELS_PY
             .replace("make_user", "create_user")
-            .replace("password_hash: str)", "password_hash: str, admin: bool)");
+            .replace("password_hash: str)", "password_hash: str, admin: bool)")
+            .replace(
+                "self.password_hash = password_hash\n",
+                "self.password_hash = password_hash\n        self.admin = admin\n",
+            );
         write_files(dir.path(), &[("app/models.py", &models)]);
         reindex_file(&mut kg, dir.path(), "app/models.py", &models);
 
@@ -1992,6 +2312,62 @@ def check_password(user: User, password: str) -> bool:
             without_ids(&kg),
             without_ids(&indexed_from_scratch(dir.path()))
         );
+    }
+
+    #[test]
+    fn test_bootstrap_links_python_keywords_to_attributes_not_parameters() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "app/compiler.py",
+                    "\
+class Compiler:
+    def __init__(self, verbose: bool = False):
+        self.verbose = verbose
+        self.output_dir = None
+
+    def link(self, objects: list, target_lang: str = \"c\") -> None:
+        pass
+",
+                ),
+                (
+                    "app/build_ext.py",
+                    "\
+from app.compiler import Compiler
+
+
+def run(objects: list) -> None:
+    compiler = Compiler(verbose=True)
+    compiler.output_dir = \"out\"
+    compiler.link(objects, target_lang=\"c++\")
+",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // `target_lang` is a parameter of `link`, not a field of
+        // `Compiler`: the keyword argument writes nothing.
+        assert!(node_in(&kg, "Compiler.target_lang", "app/compiler.py").is_none());
+        let build_ext = node_in(&kg, "app/build_ext.py", "app/build_ext.py").unwrap();
+        let mut written: Vec<&str> = kg
+            .edges
+            .iter()
+            .filter(|edge| edge.from == build_ext && edge.relation_type == "writes")
+            .map(|edge| kg.get_node(edge.to).unwrap().name.as_str())
+            .collect();
+        written.sort();
+        assert_eq!(written, ["Compiler.output_dir", "Compiler.verbose"]);
+        // The attributes that `__init__` sets are fields, typed or not.
+        for field in ["Compiler.verbose", "Compiler.output_dir"] {
+            assert_eq!(
+                referencing_files(&kg, field, "app/compiler.py"),
+                ["app/build_ext.py", "app/compiler.py"]
+            );
+        }
     }
 
     const LIB_INDEX_TS: &str = "\

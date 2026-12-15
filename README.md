@@ -96,7 +96,9 @@ What the resolver handles:
 - Kinds of definition: Spring's `view().name(...)` is not a call of a field `name`, and in `public Basket Basket { get; set; }` the type `Basket` is not the property
 - Module imports, also with aliases or several modules at once: `import torch.nn.functional as F`, `import os, app.utils`
 - Named and wildcard imports: `from models import User`, `from ._exceptions import *`
+- Submodules imported from a package, only from its directory: `from app import views` loads `app/views.py`, and so does `from . import views` in `app/`, also without an `__init__.py`
 - Relative imports, also from parent directories: `from ..models import User`, `import { helper } from '../utils'`
+- Import paths with an extension, including the `.js` name of a TypeScript file: `import { db } from './db.js'` loads `db.ts`
 - Monorepo package imports: `import { TRPCError } from '@trpc/server'`
 - Re-exports one level deep (A imports B, which re-exports from C)
 - TypeScript export specifiers: `export { TRPCError }`
@@ -233,6 +235,13 @@ and the accuracy benchmark.
   definition, not on which lines.
 - **In Rust, Go and TypeScript, a type's own file counts as a use of it**,
   because the type's name appears in its definition.
+- **Python fields come from the class body and `__init__`.** A class's
+  fields are the names its body declares (`role: str = "member"`) and the
+  attributes its `__init__` assigns (`self.password_hash = ...`). An
+  attribute first set in another method, such as a cache filled on first
+  use, is not indexed, and parameters are not fields:
+  `Client(timeout=5)` writes `Client.timeout` only if the class has that
+  attribute.
 - **Edits during a session.** After an edit, the PostToolUse hook indexes
   the edited file again, but does not resolve the references of other
   files again. If an edit adds a definition, or changes which definition a

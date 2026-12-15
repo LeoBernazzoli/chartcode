@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use tree_sitter::{Language, Parser};
 
 /// Detect language from file extension and parse accordingly.
@@ -105,6 +106,9 @@ fn extract_generic(
     match style {
         LangStyle::Rust => extract_rust_item(node, source, file, entities, parent_type),
         _ => extract_entity_universal(node, source, file, entities, style, parent_type),
+    }
+    if matches!(style, LangStyle::Python) && kind == "class_definition" {
+        extract_python_instance_attributes(node, source, file, entities);
     }
 
     // ── REFERENCE EXTRACTION ──
@@ -252,10 +256,6 @@ fn extract_entity_universal(
                         ("", false)
                     }
                 }
-            }
-            // Type-annotated fields: name: str, email: str = "default"
-            "typed_parameter" | "typed_default_parameter" if parent_type.is_some() => {
-                ("Field", true)
             }
             _ => ("", false),
         },
@@ -463,6 +463,168 @@ fn find_variable_declarator_name(node: &tree_sitter::Node, source: &[u8]) -> Opt
         }
     }
     None
+}
+
+/// Add the instance attributes of a Python class as its fields, named
+/// `Class.attribute`: what its `__init__` assigns to `self`, as
+/// `self.x = ...` or `self.x: T = ...`, once per name, at the first
+/// assignment. A name that the class body defines itself, as a class
+/// attribute, an annotation or a method (a property with a setter), is
+/// left to that definition.
+///
+/// Parameters are not fields, not even those of `__init__`: one that
+/// `__init__` does not store, such as a value passed on to
+/// `super().__init__()`, is no attribute of the instance.
+fn extract_python_instance_attributes(
+    class: &tree_sitter::Node,
+    source: &[u8],
+    file: &str,
+    entities: &mut Vec<CodeEntity>,
+) {
+    let class_name = get_name(class, source);
+    let Some(body) = class.child_by_field_name("body") else {
+        return;
+    };
+    if class_name.is_empty() {
+        return;
+    }
+
+    let mut cursor = body.walk();
+    let members: Vec<tree_sitter::Node> = body
+        .named_children(&mut cursor)
+        .map(|member| {
+            if member.kind() == "decorated_definition" {
+                member.child_by_field_name("definition").unwrap_or(member)
+            } else {
+                member
+            }
+        })
+        .collect();
+    let mut defined: HashSet<&str> = members
+        .iter()
+        .filter_map(|member| python_class_member_name(member, source))
+        .collect();
+
+    for init in &members {
+        let is_init = init.kind() == "function_definition"
+            && init
+                .child_by_field_name("name")
+                .is_some_and(|name| node_text(&name, source) == "__init__");
+        if !is_init {
+            continue;
+        }
+        let (Some(receiver), Some(init_body)) = (
+            python_first_parameter(init, source),
+            init.child_by_field_name("body"),
+        ) else {
+            continue;
+        };
+        let mut assigned = Vec::new();
+        collect_attribute_assignments(&init_body, source, receiver, &mut assigned);
+        for (attribute, assignment) in assigned {
+            if !defined.insert(attribute) {
+                continue;
+            }
+            entities.push(CodeEntity {
+                name: format!("{}.{}", class_name, attribute),
+                entity_type: "Field".into(),
+                definition: first_line(node_text(&assignment, source))
+                    .trim()
+                    .to_string(),
+                file: file.into(),
+                line_start: assignment.start_position().row + 1,
+                line_end: assignment.end_position().row + 1,
+            });
+        }
+    }
+}
+
+/// The name that a statement directly in a Python class body defines: a
+/// method, or a class attribute or annotation (`x = 0`, `x: int`).
+fn python_class_member_name<'a>(member: &tree_sitter::Node, source: &'a [u8]) -> Option<&'a str> {
+    let name = match member.kind() {
+        "function_definition" => member.child_by_field_name("name")?,
+        "expression_statement" => member
+            .named_child(0)
+            .filter(|statement| statement.kind() == "assignment")?
+            .child_by_field_name("left")
+            .filter(|left| left.kind() == "identifier")?,
+        _ => return None,
+    };
+    Some(node_text(&name, source))
+}
+
+/// The name of the first parameter of a Python function: `self` in a method.
+fn python_first_parameter<'a>(function: &tree_sitter::Node, source: &'a [u8]) -> Option<&'a str> {
+    let parameters = function.child_by_field_name("parameters")?;
+    let mut cursor = parameters.walk();
+    let first = parameters
+        .named_children(&mut cursor)
+        .find(|parameter| parameter.kind() != "comment")?;
+    let name = match first.kind() {
+        "identifier" => first,
+        "typed_parameter" => first
+            .named_child(0)
+            .filter(|name| name.kind() == "identifier")?,
+        "default_parameter" | "typed_default_parameter" => first.child_by_field_name("name")?,
+        _ => return None,
+    };
+    Some(node_text(&name, source))
+}
+
+/// Each attribute of `receiver` that an assignment under `node` sets
+/// (`receiver.x = ...`, also in `a, receiver.x = ...` and
+/// `receiver.x = receiver.y = ...`), with the assignment, in source order.
+/// Nested functions, lambdas and classes are skipped: there `receiver` may
+/// name something else.
+fn collect_attribute_assignments<'a, 'tree>(
+    node: &tree_sitter::Node<'tree>,
+    source: &'a [u8],
+    receiver: &str,
+    assigned: &mut Vec<(&'a str, tree_sitter::Node<'tree>)>,
+) {
+    match node.kind() {
+        "function_definition" | "lambda" | "class_definition" => return,
+        "assignment" => {
+            if let Some(left) = node.child_by_field_name("left") {
+                let mut targets = Vec::new();
+                collect_receiver_attributes(&left, source, receiver, &mut targets);
+                assigned.extend(targets.into_iter().map(|attribute| (attribute, *node)));
+            }
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_attribute_assignments(&child, source, receiver, assigned);
+    }
+}
+
+/// The attributes of `receiver` that an assignment target sets: `x` in
+/// `receiver.x`, or in a tuple or list of targets.
+fn collect_receiver_attributes<'a>(
+    target: &tree_sitter::Node,
+    source: &'a [u8],
+    receiver: &str,
+    attributes: &mut Vec<&'a str>,
+) {
+    match target.kind() {
+        "attribute" => {
+            let object = target.child_by_field_name("object");
+            if object.is_some_and(|o| o.kind() == "identifier" && node_text(&o, source) == receiver)
+                && let Some(attribute) = target.child_by_field_name("attribute")
+            {
+                attributes.push(node_text(&attribute, source));
+            }
+        }
+        "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern" => {
+            let mut cursor = target.walk();
+            for element in target.named_children(&mut cursor) {
+                collect_receiver_attributes(&element, source, receiver, attributes);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Extract references for Rust, Python, TypeScript, JavaScript and Go.
@@ -2111,6 +2273,142 @@ class ReadTimeout(TimeoutException):
                 .any(|r| r.target_name == "TimeoutException" && r.ref_type == RefType::UsesType),
             "Should find class inheritance reference to TimeoutException: {:?}",
             refs
+        );
+    }
+
+    /// The fields parsed from the Python `code`: name, definition and
+    /// first line of each.
+    fn python_fields(code: &str) -> Vec<(String, String, usize)> {
+        let (entities, _) = parse_file(code, "app/models.py");
+        entities
+            .into_iter()
+            .filter(|e| e.entity_type == "Field")
+            .map(|e| (e.name, e.definition, e.line_start))
+            .collect()
+    }
+
+    fn fields(expected: &[(&str, &str, usize)]) -> Vec<(String, String, usize)> {
+        expected
+            .iter()
+            .map(|&(name, definition, line)| (name.to_string(), definition.to_string(), line))
+            .collect()
+    }
+
+    #[test]
+    fn test_parse_file_python_instance_attributes_are_what_init_assigns() {
+        // `admin` is a parameter that `__init__` does not store, and
+        // `new_name` a parameter of another method: neither is a field.
+        let code = r#"class User:
+    def __init__(self, email: str, password_hash: str, admin: bool = False):
+        self.email = email
+        self.password_hash: str = password_hash
+        if admin:
+            self.role = "admin"
+        else:
+            self.role = "member"
+        self.email = email.lower()
+        self.first, self.last = email.split("@", 1)
+        self.created = self.updated = None
+        self.tags[0] = None
+        self.profile.name = None
+
+    def rename(self, new_name: str = "") -> None:
+        self.display_name = new_name
+"#;
+        assert_eq!(
+            python_fields(code),
+            fields(&[
+                ("User.email", "self.email = email", 3),
+                (
+                    "User.password_hash",
+                    "self.password_hash: str = password_hash",
+                    4
+                ),
+                ("User.role", "self.role = \"admin\"", 6),
+                (
+                    "User.first",
+                    "self.first, self.last = email.split(\"@\", 1)",
+                    10
+                ),
+                (
+                    "User.last",
+                    "self.first, self.last = email.split(\"@\", 1)",
+                    10
+                ),
+                ("User.created", "self.created = self.updated = None", 11),
+                ("User.updated", "self.updated = None", 11),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_parse_file_python_class_body_fields_stay() {
+        // Annotations and class attributes are fields where the class body
+        // declares them. Assigning them in `__init__`, or assigning a
+        // property, adds no second node.
+        let code = r#"@dataclass
+class Point:
+    x: int
+    y: int = 0
+
+    def moved(self, dx: int) -> "Point":
+        return Point(self.x + dx, self.y)
+
+
+class Settings:
+    debug: bool = False
+    name = "app"
+
+    def __init__(self, debug: bool, name: str, appname: str):
+        self.debug = debug
+        self.name = name
+        self.appname = appname
+
+    @property
+    def appname(self) -> str:
+        return self._appname
+
+    @appname.setter
+    def appname(self, value: str) -> None:
+        self._appname = value
+"#;
+        assert_eq!(
+            python_fields(code),
+            fields(&[
+                ("Point.x", "x: int", 3),
+                ("Point.y", "y: int = 0", 4),
+                ("Settings.debug", "debug: bool = False", 11),
+                ("Settings.name", "name = \"app\"", 12),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_parse_file_python_instance_attributes_of_the_init_receiver_only() {
+        // The receiver is the first parameter, whatever its name. Nested
+        // functions and classes have their own.
+        let code = r#"class Outer:
+    def __init__(this, factory):
+        this.factory = factory
+        self = factory()
+        self.size = 0
+
+        class Inner:
+            def __init__(self):
+                self.value = 1
+
+        def reset(this):
+            this.cleared = True
+
+        this.inner = Inner()
+"#;
+        assert_eq!(
+            python_fields(code),
+            fields(&[
+                ("Outer.factory", "this.factory = factory", 3),
+                ("Outer.inner", "this.inner = Inner()", 14),
+                ("Inner.value", "self.value = 1", 9),
+            ])
         );
     }
 
