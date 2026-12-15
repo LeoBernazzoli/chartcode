@@ -1093,8 +1093,10 @@ fn package_entry_points<'a>(
     entry_points
 }
 
-/// Record the entry points one `package.json` declares: `exports["."]`,
-/// else `main`, else `src/index.ts`; then its subpath exports.
+/// Record the entry points one `package.json` declares: the main entry,
+/// from `exports` (its `.` subpath, or `exports` itself when it is a path
+/// or a conditions object), else `main`, else `src/index.ts`; then its
+/// subpath exports, such as `@trpc/server/observable`.
 fn add_package_entry_points(
     entry_points: &mut HashMap<String, String>,
     manifest: &serde_json::Value,
@@ -1114,11 +1116,19 @@ fn add_package_entry_points(
     };
 
     let exports = manifest.get("exports");
-    let main_entry = exports
-        .and_then(|e| {
-            e.get(".")
-                .and_then(|dot| export_target(dot, &["import", "default", "require"]))
-                .or_else(|| e.as_str().map(String::from))
+    // Subpaths start with a dot; any other key is a condition of `.`.
+    let subpaths = exports
+        .and_then(|e| e.as_object())
+        .filter(|e| e.keys().any(|key| key.starts_with('.')));
+    let main_export = match subpaths {
+        Some(subpaths) => subpaths.get("."),
+        None => exports,
+    };
+    let main_entry = main_export
+        .and_then(|entry| {
+            export_targets(entry)
+                .first()
+                .map(|target| target.to_string())
         })
         .or_else(|| {
             manifest
@@ -1136,30 +1146,45 @@ fn add_package_entry_points(
     };
     entry_points.insert(name.to_string(), main_file);
 
-    for (subpath, target) in exports.and_then(|e| e.as_object()).into_iter().flatten() {
+    for (subpath, entry) in subpaths.into_iter().flatten() {
         if subpath == "." || subpath == "./package.json" {
             continue;
         }
-        if let Some(target) = export_target(target, &["import", "default"]) {
-            let file = in_package(&target);
-            if all_files.contains(&file) {
-                let key = format!("{}/{}", name, subpath.trim_start_matches("./"));
-                entry_points.insert(key, file);
-            }
+        let file = export_targets(entry)
+            .into_iter()
+            .map(in_package)
+            .find(|file| all_files.contains(file));
+        if let Some(file) = file {
+            let key = format!("{}/{}", name, subpath.trim_start_matches("./"));
+            entry_points.insert(key, file);
         }
     }
 }
 
-/// The file an `exports` entry points to: a string, or the first of
-/// `conditions` present in a conditions object, if that is a string.
-fn export_target(entry: &serde_json::Value, conditions: &[&str]) -> Option<String> {
-    entry.as_str().map(String::from).or_else(|| {
-        conditions
+/// The conditions of a package's `exports` that are followed, in the order
+/// they are tried: the module that an ES `import` loads, the one that every
+/// environment falls back to, the CommonJS module, then the type
+/// declarations.
+const EXPORT_CONDITIONS: [&str; 4] = ["import", "default", "require", "types"];
+
+/// The paths that an `exports` entry points to, in the order they are
+/// tried. A string is a path. A conditions object gives the paths of its
+/// [`EXPORT_CONDITIONS`], in that order and however deep they nest:
+/// `{"import": {"types": "./dist/index.d.mts", "default":
+/// "./dist/index.mjs"}}` gives `./dist/index.mjs`, then
+/// `./dist/index.d.mts`. An array gives the paths of its elements, which
+/// are fallbacks for one another.
+fn export_targets(entry: &serde_json::Value) -> Vec<&str> {
+    match entry {
+        serde_json::Value::String(path) => vec![path.as_str()],
+        serde_json::Value::Array(fallbacks) => fallbacks.iter().flat_map(export_targets).collect(),
+        serde_json::Value::Object(conditions) => EXPORT_CONDITIONS
             .iter()
-            .find_map(|condition| entry.get(*condition))
-            .and_then(|target| target.as_str())
-            .map(String::from)
-    })
+            .filter_map(|condition| conditions.get(*condition))
+            .flat_map(export_targets)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Find a package's entry file in the project: `entry` itself, or, since
@@ -1951,6 +1976,97 @@ mod tests {
         // Only relative Python imports name a namespace package.
         assert!(submodules("from compilers.C import base", "ccompiler.py").is_empty());
         assert!(submodules("import { base } from './compilers/C'", "ccompiler.ts").is_empty());
+    }
+
+    #[test]
+    fn test_export_targets_follow_nested_conditions_in_a_fixed_order() {
+        let targets = |entry: &str| -> Vec<String> {
+            let entry: serde_json::Value = serde_json::from_str(entry).unwrap();
+            export_targets(&entry)
+                .into_iter()
+                .map(String::from)
+                .collect()
+        };
+        assert_eq!(targets(r#""./dist/index.js""#), ["./dist/index.js"]);
+        // As tRPC's packages declare each entry: one conditions object in
+        // another.
+        assert_eq!(
+            targets(
+                r#"{
+                    "require": {"types": "./dist/index.d.cts", "default": "./dist/index.cjs"},
+                    "import": {"types": "./dist/index.d.mts", "default": "./dist/index.mjs"}
+                }"#
+            ),
+            [
+                "./dist/index.mjs",
+                "./dist/index.d.mts",
+                "./dist/index.cjs",
+                "./dist/index.d.cts"
+            ]
+        );
+        // In the fixed order, not the file's, and without the conditions
+        // that are not followed.
+        assert_eq!(
+            targets(r#"{"types": "./index.d.ts", "node": "./node.js", "default": "./index.js"}"#),
+            ["./index.js", "./index.d.ts"]
+        );
+        // An array lists fallbacks, in order.
+        assert_eq!(
+            targets(r#"["./dist/a.js", {"import": "./dist/b.mjs"}]"#),
+            ["./dist/a.js", "./dist/b.mjs"]
+        );
+        // `null` keeps a subpath private.
+        assert!(targets("null").is_empty());
+    }
+
+    /// The entry points, sorted, that `manifest` declares as the
+    /// `package.json` of the package in `package_dir`.
+    fn entry_points_of(
+        manifest: &str,
+        package_dir: &str,
+        files: &HashSet<String>,
+    ) -> Vec<(String, String)> {
+        let manifest: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        let mut entry_points = HashMap::new();
+        add_package_entry_points(&mut entry_points, &manifest, package_dir, files);
+        let mut entry_points: Vec<(String, String)> = entry_points.into_iter().collect();
+        entry_points.sort();
+        entry_points
+    }
+
+    #[test]
+    fn test_package_entry_points_follow_nested_conditions() {
+        let files = file_set(&[
+            "packages/ui/src/button.tsx",
+            "packages/ui/src/index.ts",
+            "packages/ui/src/theme/index.ts",
+        ]);
+        let manifest = r#"{
+            "name": "@acme/ui",
+            "exports": {
+                "./package.json": "./package.json",
+                ".": {"import": {"types": "./src/index.ts", "default": "./src/index.ts"}},
+                "./button": {"import": {"types": "./src/button.tsx", "default": "./src/button.tsx"}},
+                "./theme": [{"browser": "./src/theme/browser.ts"}, "./src/theme/index.ts"],
+                "./missing": {"import": {"default": "./src/missing.ts"}}
+            }
+        }"#;
+        let entry = |name: &str, file: &str| (name.to_string(), file.to_string());
+        assert_eq!(
+            entry_points_of(manifest, "packages/ui", &files),
+            [
+                entry("@acme/ui", "packages/ui/src/index.ts"),
+                entry("@acme/ui/button", "packages/ui/src/button.tsx"),
+                entry("@acme/ui/theme", "packages/ui/src/theme/index.ts"),
+            ]
+        );
+        // `exports` can be the conditions of `.` itself.
+        let manifest =
+            r#"{"name": "@acme/ui", "exports": {"import": {"default": "./src/button.tsx"}}}"#;
+        assert_eq!(
+            entry_points_of(manifest, "packages/ui", &files),
+            [entry("@acme/ui", "packages/ui/src/button.tsx")]
+        );
     }
 
     #[test]
