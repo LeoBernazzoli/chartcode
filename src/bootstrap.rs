@@ -955,8 +955,8 @@ const MODULE_FILE_ENDINGS: [&str; 8] = [
     "/mod.rs",
 ];
 
-/// The project file that ends with `module_path` and one of
-/// [`MODULE_FILE_ENDINGS`], closest to the directory `from_dir`.
+/// The project file that names the module at `module_path` (see
+/// [`names_module`]), closest to the directory `from_dir`.
 ///
 /// Several files can match, such as two `utils.py`. The one that shares
 /// the most leading directories with `from_dir` wins, then the one in the
@@ -968,14 +968,9 @@ fn closest_module_file(
     from_dir: &str,
     all_files: &HashSet<String>,
 ) -> Option<String> {
-    let suffixes = MODULE_FILE_ENDINGS.map(|ending| format!("{module_path}{ending}"));
     all_files
         .iter()
-        .filter(|file| {
-            suffixes
-                .iter()
-                .any(|suffix| file.ends_with(suffix.as_str()))
-        })
+        .filter(|file| names_module(file, module_path))
         .min_by_key(|file| {
             (
                 Reverse(shared_dirs(from_dir, file)),
@@ -984,6 +979,22 @@ fn closest_module_file(
             )
         })
         .cloned()
+}
+
+/// Whether `file` ends with `module_path` and one of
+/// [`MODULE_FILE_ENDINGS`], with the module path starting at a path
+/// component: `utils` names `utils.py`, `lib/utils.py` and
+/// `utils/__init__.py`, but not `string_utils.py`. A module path that
+/// starts with `/`, such as `/sub/models` for the relative `.sub.models`,
+/// is at a component boundary already.
+fn names_module(file: &str, module_path: &str) -> bool {
+    MODULE_FILE_ENDINGS.iter().any(|ending| {
+        file.strip_suffix(ending)
+            .and_then(|rest| rest.strip_suffix(module_path))
+            .is_some_and(|before| {
+                before.is_empty() || before.ends_with('/') || module_path.starts_with('/')
+            })
+    })
 }
 
 /// The number of leading directories that the directory `dir` and the
@@ -1123,6 +1134,29 @@ mod tests {
                 Some("lib/utils.py")
             );
         }
+    }
+
+    #[test]
+    fn test_resolve_import_to_file_matches_whole_path_components() {
+        let files = file_set(&[
+            "app/types.py",
+            "app/sub/models.py",
+            "lib/sub/models.py",
+            "tests/test_sub_types.py",
+        ]);
+        let resolve = |module: &str, from: &str| resolve_import_to_file(module, from, &files);
+        // `types` is not the end of `test_sub_types`, however close it is.
+        assert_eq!(
+            resolve("types", "tests/test_main.py").as_deref(),
+            Some("app/types.py")
+        );
+        assert_eq!(resolve("sub_types", "tests/test_main.py"), None);
+        // A dotted relative import that the relative lookup misses is
+        // still found by the project-wide search.
+        assert_eq!(
+            resolve(".sub.models", "app/main.py").as_deref(),
+            Some("app/sub/models.py")
+        );
     }
 
     #[test]
