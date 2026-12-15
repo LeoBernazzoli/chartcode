@@ -2086,6 +2086,101 @@ class OwnerController {
     }
 
     #[test]
+    fn test_bootstrap_follows_chains_of_re_exports() {
+        let dir = tempdir().unwrap();
+        // Each name is defined twice, in `src/` and in `lib/`, and the
+        // right definition is two re-exports away from the file that
+        // imports it, so only the chain can pick it.
+        let link = "export function httpLink() {}\n";
+        let errors = "export function formatError() {}\nexport function parseError() {}\n";
+        let router = "export interface AnyRouter {}\n";
+        let helper = "export function helper() {}\n";
+        let (main, index) = ("app/main.ts", "src/index.ts");
+        let (links, errors_barrel, router_barrel) =
+            ("src/links.ts", "src/errors.ts", "src/router.ts");
+        write_files(
+            dir.path(),
+            &[
+                (
+                    main,
+                    "import { httpLink, formatError, parseError, helper, type AnyTRPCRouter } from '../src';\n\n\
+                     export function main(router: AnyTRPCRouter) {\n  httpLink();\n  formatError();\n  parseError();\n  helper();\n}\n",
+                ),
+                (
+                    index,
+                    "export * from './links';\nexport { formatError } from './errors';\n\
+                     export {\n  /** {@link AnyRouter} */\n  type AnyRouter as AnyTRPCRouter,\n} from './router';\n",
+                ),
+                // A cycle of re-exports ends.
+                (
+                    links,
+                    "export * from './links/httpLink';\nexport * from './index';\n",
+                ),
+                // An import is not a re-export: `helper` is not passed on.
+                (
+                    errors_barrel,
+                    "import { helper } from './helpers';\n\nexport * from './errors/format';\n",
+                ),
+                (router_barrel, "export * from './router/types';\n"),
+                ("src/links/httpLink.ts", link),
+                ("src/errors/format.ts", errors),
+                ("src/router/types.ts", router),
+                ("src/helpers.ts", helper),
+                ("lib/links/httpLink.ts", link),
+                ("lib/errors/format.ts", errors),
+                ("lib/router/types.ts", router),
+                ("lib/helpers.ts", helper),
+            ],
+        );
+
+        let mut kg = indexed_from_scratch(dir.path());
+
+        // `export *` twice.
+        assert_eq!(
+            referencing_files(&kg, "httpLink", "src/links/httpLink.ts"),
+            [main]
+        );
+        assert!(referencing_files(&kg, "httpLink", "lib/links/httpLink.ts").is_empty());
+        // A named re-export, then `export *`.
+        assert_eq!(
+            referencing_files(&kg, "formatError", "src/errors/format.ts"),
+            [main, index]
+        );
+        assert!(referencing_files(&kg, "formatError", "lib/errors/format.ts").is_empty());
+        // A renamed re-export: `AnyTRPCRouter` is `AnyRouter`, whose own
+        // file names it too.
+        assert_eq!(
+            referencing_files(&kg, "AnyRouter", "src/router/types.ts"),
+            [main, index, "src/router/types.ts"]
+        );
+        assert_eq!(
+            referencing_files(&kg, "AnyRouter", "lib/router/types.ts"),
+            ["lib/router/types.ts"]
+        );
+        // Only the names a re-export lists: `parseError` is in the module
+        // that `errors.ts` passes on, but `index.ts` passes on only
+        // `formatError` from it.
+        for file in ["src/errors/format.ts", "lib/errors/format.ts"] {
+            assert!(referencing_files(&kg, "parseError", file).is_empty());
+        }
+        assert_eq!(
+            referencing_files(&kg, "helper", "src/helpers.ts"),
+            [errors_barrel]
+        );
+        assert!(referencing_files(&kg, "helper", "lib/helpers.ts").is_empty());
+
+        // Indexing the files again resolves their references the same way.
+        for file in [main, index, links, errors_barrel, router_barrel] {
+            let source = std::fs::read_to_string(dir.path().join(file)).unwrap();
+            reindex_file(&mut kg, dir.path(), file, &source);
+        }
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
+        );
+    }
+
+    #[test]
     fn test_files_are_indexed_in_name_order() {
         let dir = tempdir().unwrap();
         // Created out of name order: depending on the file system, a
