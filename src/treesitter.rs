@@ -665,6 +665,7 @@ fn extract_ref_universal(
                             source_line: node.start_position().row + 1,
                             target_name: name,
                             ref_type: RefType::Calls,
+                            receiver: None,
                         });
                     }
                 }
@@ -680,6 +681,7 @@ fn extract_ref_universal(
                             source_line: node.start_position().row + 1,
                             target_name: node_text(&method, source).to_string(),
                             ref_type: RefType::MethodCall,
+                            receiver: member_receiver(&func, source),
                         });
                     }
                 }
@@ -694,6 +696,7 @@ fn extract_ref_universal(
                             source_line: node.start_position().row + 1,
                             target_name: name.to_string(),
                             ref_type: RefType::Calls,
+                            receiver: None,
                         });
                     }
                 }
@@ -756,6 +759,7 @@ fn extract_ref_universal(
                     } else {
                         RefType::ReadsField
                     },
+                    receiver: member_receiver(node, source),
                 });
             }
         }
@@ -780,6 +784,7 @@ fn extract_ref_universal(
                 source_line: node.start_position().row + 1,
                 target_name: name,
                 ref_type: RefType::UsesType,
+                receiver: None,
             });
         }
     }
@@ -798,6 +803,7 @@ fn extract_ref_universal(
                     source_line: node.start_position().row + 1,
                     target_name: name,
                     ref_type: RefType::UsesType,
+                    receiver: None,
                 });
             }
         }
@@ -814,6 +820,7 @@ fn extract_ref_universal(
                 source_line: node.start_position().row + 1,
                 target_name: name,
                 ref_type: RefType::WritesField,
+                receiver: None,
             });
         }
     }
@@ -850,6 +857,7 @@ fn extract_ref_universal(
                         source_line: node.start_position().row + 1,
                         target_name: name,
                         ref_type: RefType::UsesType,
+                        receiver: None,
                     });
                 }
             }
@@ -865,6 +873,7 @@ fn extract_ref_universal(
                         source_line: node.start_position().row + 1,
                         target_name: name,
                         ref_type: RefType::UsesType,
+                        receiver: None,
                     });
                 }
             }
@@ -882,6 +891,7 @@ fn extract_ref_universal(
                 source_line: node.start_position().row + 1,
                 target_name: name,
                 ref_type: RefType::UsesType,
+                receiver: None,
             });
         }
     }
@@ -898,6 +908,7 @@ fn extract_ref_universal(
                 source_line: node.start_position().row + 1,
                 target_name: name,
                 ref_type: RefType::UsesType,
+                receiver: None,
             });
         }
     }
@@ -916,8 +927,9 @@ fn extract_java_refs(
         // compute(), w.compute(), Widget.create()
         "method_invocation" => {
             if let Some(name) = node.child_by_field_name("name") {
-                if node.child_by_field_name("object").is_some() {
-                    push_reference(refs, file, &name, source, RefType::MethodCall);
+                if let Some(object) = node.child_by_field_name("object") {
+                    let ref_type = RefType::MethodCall;
+                    push_member_reference(refs, file, &name, source, ref_type, Some(object));
                 } else if !is_builtin(node_text(&name, source), LangStyle::Java) {
                     push_reference(refs, file, &name, source, RefType::Calls);
                 }
@@ -927,13 +939,16 @@ fn extract_java_refs(
         // Widget::new, which ends with the `new` keyword.
         "method_reference" => {
             if let Some(name) = last_child(node).filter(|n| n.kind() == "identifier") {
-                push_reference(refs, file, &name, source, RefType::MethodCall);
+                let ref_type = RefType::MethodCall;
+                push_member_reference(refs, file, &name, source, ref_type, node.named_child(0));
             }
         }
         // w.size, this.size = size, w.size++
         "field_access" => {
             if let Some(field) = node.child_by_field_name("field") {
-                push_reference(refs, file, &field, source, member_access_ref_type(node));
+                let ref_type = member_access_ref_type(node);
+                let object = node.child_by_field_name("object");
+                push_member_reference(refs, file, &field, source, ref_type, object);
             }
         }
         "type_identifier" if !is_primitive_type(node_text(node, source), LangStyle::Java) => {
@@ -956,13 +971,16 @@ fn extract_csharp_refs(
     match node.kind() {
         // Compute(), Build<T>(), w.Compute(), w?.Compute()
         "invocation_expression" => {
-            if let Some((name, ref_type)) = node
+            if let Some((name, receiver)) = node
                 .child_by_field_name("function")
                 .and_then(|function| csharp_callee(&function))
-                && (ref_type == RefType::MethodCall
-                    || !is_builtin(node_text(&name, source), LangStyle::CSharp))
+                && (receiver.is_some() || !is_builtin(node_text(&name, source), LangStyle::CSharp))
             {
-                push_reference(refs, file, &name, source, ref_type);
+                let ref_type = match receiver {
+                    Some(_) => RefType::MethodCall,
+                    None => RefType::Calls,
+                };
+                push_member_reference(refs, file, &name, source, ref_type, receiver);
             }
         }
         // w.Size, x.Size = 3, w?.Size; not the method of a call
@@ -971,7 +989,9 @@ fn extract_csharp_refs(
                 .child_by_field_name("name")
                 .and_then(|name| csharp_simple_name(&name))
             {
-                push_reference(refs, file, &name, source, member_access_ref_type(node));
+                let ref_type = member_access_ref_type(node);
+                let receiver = csharp_receiver(node);
+                push_member_reference(refs, file, &name, source, ref_type, receiver);
             }
         }
         // new Widget { Size = 3 }: an object initializer sets Widget.Size
@@ -1003,24 +1023,39 @@ fn extract_csharp_refs(
     }
 }
 
-/// The name of the method that an invocation's `function` calls:
-/// `Calls` when unqualified (`Compute()`), `MethodCall` on an object
-/// (`w.Compute()`, `w?.Compute()`).
+/// The name of the method that an invocation's `function` calls, with
+/// the object it is called on: none when unqualified (`Compute()`), `w`
+/// in `w.Compute()` and `w?.Compute()`.
 fn csharp_callee<'tree>(
     function: &tree_sitter::Node<'tree>,
-) -> Option<(tree_sitter::Node<'tree>, RefType)> {
+) -> Option<(tree_sitter::Node<'tree>, Option<tree_sitter::Node<'tree>>)> {
     match function.kind() {
-        "identifier" | "generic_name" => {
-            csharp_simple_name(function).map(|name| (name, RefType::Calls))
+        "identifier" | "generic_name" => csharp_simple_name(function).map(|name| (name, None)),
+        "member_access_expression" | "member_binding_expression" => {
+            let receiver = csharp_receiver(function)?;
+            function
+                .child_by_field_name("name")
+                .and_then(|name| csharp_simple_name(&name))
+                .map(|name| (name, Some(receiver)))
         }
-        "member_access_expression" | "member_binding_expression" => function
-            .child_by_field_name("name")
-            .and_then(|name| csharp_simple_name(&name))
-            .map(|name| (name, RefType::MethodCall)),
         // w?.Compute: the member binding after `?.` comes last.
         "conditional_access_expression" => {
             last_child(function).and_then(|binding| csharp_callee(&binding))
         }
+        _ => None,
+    }
+}
+
+/// The object a C# member access reads its member from: `w` in `w.Size`,
+/// and in `w?.Size`, whose member binding `.Size` follows the condition
+/// of the conditional access.
+fn csharp_receiver<'tree>(member: &tree_sitter::Node<'tree>) -> Option<tree_sitter::Node<'tree>> {
+    match member.kind() {
+        "member_access_expression" => member.child_by_field_name("expression"),
+        "member_binding_expression" => member
+            .parent()
+            .filter(|parent| parent.kind() == "conditional_access_expression")
+            .and_then(|parent| parent.child_by_field_name("condition")),
         _ => None,
     }
 }
@@ -1128,12 +1163,38 @@ fn push_reference(
     source: &[u8],
     ref_type: RefType,
 ) {
+    push_member_reference(refs, file, name_node, source, ref_type, None);
+}
+
+/// Record a reference to the name that `name_node` spells, as a member of
+/// `receiver` if there is one.
+fn push_member_reference(
+    refs: &mut Vec<CodeReference>,
+    file: &str,
+    name_node: &tree_sitter::Node,
+    source: &[u8],
+    ref_type: RefType,
+    receiver: Option<tree_sitter::Node>,
+) {
     refs.push(CodeReference {
         source_file: file.into(),
         source_line: name_node.start_position().row + 1,
         target_name: node_text(name_node, source).to_string(),
         ref_type,
+        receiver: receiver.map(|receiver| Receiver::of(node_text(&receiver, source))),
     });
+}
+
+/// The receiver of a member access `node`: a Python `attribute`, a JS/TS
+/// `member_expression`, a Rust `field_expression` or a Go
+/// `selector_expression`.
+fn member_receiver(node: &tree_sitter::Node, source: &[u8]) -> Option<Receiver> {
+    let receiver = ["object", "value", "operand"]
+        .into_iter()
+        .find_map(|field| node.child_by_field_name(field));
+    Some(receiver.map_or(Receiver::Expression, |receiver| {
+        Receiver::of(node_text(&receiver, source))
+    }))
 }
 
 fn last_child<'tree>(node: &tree_sitter::Node<'tree>) -> Option<tree_sitter::Node<'tree>> {
@@ -1483,6 +1544,44 @@ pub struct CodeReference {
     pub source_line: usize,
     pub target_name: String,
     pub ref_type: RefType,
+    /// What a member access names its member on: `user` in `user.email`
+    /// and `user.save()`. None for a name used on its own, such as `f()`,
+    /// a type or a keyword argument.
+    pub receiver: Option<Receiver>,
+}
+
+/// The expression before the member in a member access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Receiver {
+    /// A name, or a path of names by its last one: `user` in `user.save()`,
+    /// `User` in `User.find()` and `models.User.find()`, `self` in
+    /// `self.save()`.
+    Name(String),
+    /// Any other expression: `get_user().save()`, `users[0].email`.
+    Expression,
+}
+
+impl Receiver {
+    /// The receiver whose source text is `text`. A path joins names with
+    /// `.`, `?.` or `::`, and may span lines.
+    pub fn of(text: &str) -> Self {
+        let path: String = text
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '?')
+            .collect();
+        let is_name = |part: &str| {
+            let mut chars = part.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+                && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        };
+        let mut parts = path.split(['.', ':']).filter(|part| !part.is_empty());
+        match parts.clone().next_back() {
+            Some(last) if parts.all(is_name) => Receiver::Name(last.to_string()),
+            _ => Receiver::Expression,
+        }
+    }
 }
 
 /// Parse Rust source and return its definitions only (no references).
@@ -1537,6 +1636,7 @@ fn extract_references(
                                 source_line: node.start_position().row + 1,
                                 target_name: node_text(&method_node, source).to_string(),
                                 ref_type: RefType::MethodCall,
+                                receiver: member_receiver(&func_node, source),
                             });
                         }
                     }
@@ -1571,6 +1671,7 @@ fn extract_references(
                                 source_line: node.start_position().row + 1,
                                 target_name: name,
                                 ref_type: RefType::Calls,
+                                receiver: None,
                             });
                         }
                     }
@@ -1584,6 +1685,7 @@ fn extract_references(
                                 source_line: node.start_position().row + 1,
                                 target_name: name.to_string(),
                                 ref_type: RefType::Calls,
+                                receiver: None,
                             });
                         }
                     }
@@ -1624,6 +1726,7 @@ fn extract_references(
                     } else {
                         RefType::ReadsField
                     },
+                    receiver: member_receiver(node, source),
                 });
             }
         }
@@ -1635,6 +1738,7 @@ fn extract_references(
                     source_line: node.start_position().row + 1,
                     target_name: name,
                     ref_type: RefType::UsesType,
+                    receiver: None,
                 });
             }
         }
@@ -1648,6 +1752,7 @@ fn extract_references(
                         source_line: node.start_position().row + 1,
                         target_name: name,
                         ref_type: RefType::WritesField,
+                        receiver: None,
                     });
                 }
             }
@@ -2988,5 +3093,136 @@ public record struct Money(decimal Amount);
             assert_eq!(RefType::Calls.target_kinds(language), ["Method"]);
             assert_eq!(RefType::MethodCall.target_kinds(language), ["Method"]);
         }
+    }
+
+    #[test]
+    fn test_receiver_of_a_path_is_its_last_name() {
+        let name = |name: &str| Receiver::Name(name.to_string());
+        assert_eq!(Receiver::of("user"), name("user"));
+        assert_eq!(Receiver::of("self"), name("self"));
+        assert_eq!(Receiver::of("models.User"), name("User"));
+        assert_eq!(Receiver::of("crate::glob::Glob"), name("Glob"));
+        assert_eq!(Receiver::of("w?"), name("w"));
+        assert_eq!(Receiver::of("this\n    .client"), name("client"));
+        for expression in [
+            "get_user()",
+            "users[0]",
+            "\"{}\"",
+            "(a + b)",
+            "new Widget()",
+        ] {
+            assert_eq!(
+                Receiver::of(expression),
+                Receiver::Expression,
+                "{expression}"
+            );
+        }
+    }
+
+    /// What the reference of `ref_type` to `name` in `refs` names its
+    /// member on.
+    fn receiver_of(refs: &[CodeReference], name: &str, ref_type: RefType) -> Option<Receiver> {
+        refs.iter()
+            .find(|r| r.target_name == name && r.ref_type == ref_type)
+            .unwrap_or_else(|| panic!("no {ref_type:?} reference to {name}"))
+            .receiver
+            .clone()
+    }
+
+    #[test]
+    fn test_parse_file_records_what_member_accesses_name_their_member_on() {
+        use RefType::*;
+        let name = |name: &str| Some(Receiver::Name(name.to_string()));
+        let expression = Some(Receiver::Expression);
+
+        let python = r#"
+def handle(client, path, users):
+    response = client.get("/")
+    check(response.status_code)
+    label = "{}".format(path)
+    base = os.path.basename(path)
+    route = make_route(status_code=201)
+    users[0].email = label
+"#;
+        let (_, refs) = parse_file(python, "app.py");
+        assert_eq!(receiver_of(&refs, "get", MethodCall), name("client"));
+        assert_eq!(
+            receiver_of(&refs, "status_code", ReadsField),
+            name("response")
+        );
+        assert_eq!(receiver_of(&refs, "format", MethodCall), expression);
+        assert_eq!(receiver_of(&refs, "basename", MethodCall), name("path"));
+        assert_eq!(receiver_of(&refs, "email", WritesField), expression);
+        // A name used on its own, and a keyword argument, name no receiver.
+        assert_eq!(receiver_of(&refs, "make_route", Calls), None);
+        assert_eq!(receiver_of(&refs, "status_code", WritesField), None);
+
+        let java = r#"
+class Report {
+    int total(Box b, String s) {
+        StringUtils.isAlpha(s);
+        b.size = b.compute();
+        items.forEach(Printer::print);
+        return this.items.size() + helper();
+    }
+}
+"#;
+        let (_, refs) = parse_file(java, "Report.java");
+        assert_eq!(
+            receiver_of(&refs, "isAlpha", MethodCall),
+            name("StringUtils")
+        );
+        assert_eq!(receiver_of(&refs, "size", WritesField), name("b"));
+        assert_eq!(receiver_of(&refs, "compute", MethodCall), name("b"));
+        assert_eq!(receiver_of(&refs, "print", MethodCall), name("Printer"));
+        assert_eq!(receiver_of(&refs, "size", MethodCall), name("items"));
+        assert_eq!(receiver_of(&refs, "helper", Calls), None);
+
+        let csharp = r#"
+class Counter
+{
+    void Update(Widget w)
+    {
+        var s = w?.Size;
+        w.Total = Compute(s);
+        var made = new Widget { Color = 1 };
+        Logger.Write(s);
+    }
+}
+"#;
+        let (_, refs) = parse_file(csharp, "Counter.cs");
+        assert_eq!(receiver_of(&refs, "Size", ReadsField), name("w"));
+        assert_eq!(receiver_of(&refs, "Total", WritesField), name("w"));
+        assert_eq!(receiver_of(&refs, "Write", MethodCall), name("Logger"));
+        assert_eq!(receiver_of(&refs, "Compute", Calls), None);
+        // An object initializer sets a member of the object it makes.
+        assert_eq!(receiver_of(&refs, "Color", WritesField), None);
+
+        let typescript = r#"
+function load(client: Client) {
+  client.fetchAll();
+  const id = client?.session.id;
+  getStore().reset();
+}
+"#;
+        let (_, refs) = parse_file(typescript, "load.ts");
+        assert_eq!(receiver_of(&refs, "fetchAll", MethodCall), name("client"));
+        assert_eq!(receiver_of(&refs, "id", ReadsField), name("session"));
+        assert_eq!(receiver_of(&refs, "reset", MethodCall), expression);
+
+        let go = "package main\n\nfunc main() {\n\tr.Use(middleware.Logger)\n}\n";
+        let (_, refs) = parse_file(go, "main.go");
+        assert_eq!(receiver_of(&refs, "Logger", ReadsField), name("middleware"));
+
+        let rust = r#"
+fn run(w: &mut Widget) {
+    w.size = w.compute();
+    let s = self.glob.as_str();
+}
+"#;
+        let (_, refs) = parse_file(rust, "run.rs");
+        assert_eq!(receiver_of(&refs, "size", WritesField), name("w"));
+        assert_eq!(receiver_of(&refs, "compute", MethodCall), name("w"));
+        assert_eq!(receiver_of(&refs, "as_str", MethodCall), name("glob"));
     }
 }
