@@ -2446,6 +2446,86 @@ class OwnerController {
         assert!(referencing_files(&kg, "shared", "packages/other/src/shared.ts").is_empty());
     }
 
+    /// A package declared as tRPC declares `@trpc/server`: each subpath
+    /// export points to build output in `dist/`, through nested
+    /// conditions.
+    const SERVER_PACKAGE_JSON: &str = r#"{
+  "name": "@acme/server",
+  "exports": {
+    ".": {
+      "import": {"types": "./dist/index.d.mts", "default": "./dist/index.mjs"},
+      "require": {"types": "./dist/index.d.cts", "default": "./dist/index.cjs"}
+    },
+    "./adapters/express": {
+      "import": {"types": "./dist/adapters/express.d.mts", "default": "./dist/adapters/express.mjs"},
+      "require": {"types": "./dist/adapters/express.d.cts", "default": "./dist/adapters/express.cjs"}
+    },
+    "./observable": {
+      "import": {"types": "./dist/observable/index.d.mts", "default": "./dist/observable/index.mjs"},
+      "require": {"types": "./dist/observable/index.d.cts", "default": "./dist/observable/index.cjs"}
+    }
+  }
+}"#;
+
+    #[test]
+    fn test_bootstrap_resolves_package_subpath_exports() {
+        let dir = tempdir().unwrap();
+        let (observable, express, main) = (
+            "packages/server/src/observable/index.ts",
+            "packages/server/src/adapters/express.ts",
+            "packages/app/src/main.ts",
+        );
+        // Both names are defined in another package too, so that only the
+        // imports can pick the right ones.
+        let main_ts = "\
+import { observable } from '@acme/server/observable';
+import { createExpressMiddleware } from '@acme/server/adapters/express';
+
+observable();
+";
+        write_files(
+            dir.path(),
+            &[
+                ("packages/server/package.json", SERVER_PACKAGE_JSON),
+                (
+                    "packages/server/src/index.ts",
+                    "export const version = 1;\n",
+                ),
+                (observable, "export function observable() {}\n"),
+                (express, "export function createExpressMiddleware() {}\n"),
+                (
+                    "packages/other/src/index.ts",
+                    "export function observable() {}\nexport function createExpressMiddleware() {}\n",
+                ),
+                (main, main_ts),
+            ],
+        );
+
+        let mut kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(referencing_files(&kg, "observable", observable), [main]);
+        let other = "packages/other/src/index.ts";
+        for name in ["observable", "createExpressMiddleware"] {
+            assert!(referencing_files(&kg, name, other).is_empty(), "{name}");
+        }
+
+        // main.ts starts using the adapter: `reindex` resolves the new
+        // reference through the subpath export too.
+        let edited_main = format!("{main_ts}createExpressMiddleware();\n");
+        write_files(dir.path(), &[(main, &edited_main)]);
+        reindex_file(&mut kg, dir.path(), main, &edited_main);
+
+        assert_eq!(
+            referencing_files(&kg, "createExpressMiddleware", express),
+            [main]
+        );
+        assert!(referencing_files(&kg, "createExpressMiddleware", other).is_empty());
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
+        );
+    }
+
     #[test]
     fn test_files_are_indexed_in_name_order() {
         let dir = tempdir().unwrap();
