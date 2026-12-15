@@ -246,10 +246,10 @@ and the accuracy benchmark.
   attribute.
 - **`self` sees the base classes that the project defines under their
   names.** A reference through `self` (or `cls` in a class method) looks
-  for the member in the method's class, then in the bases its `class`
-  statement names, their bases, and so on. Each base is looked up by name
-  from the module of the class that names it, as other names are. A base
-  imported under another name, such as setuptools'
+  for the member in the method's class, then in its base classes, theirs,
+  and so on, in the order Python looks in them. Each base is looked up by
+  name from the module of the class that names it, as other names are. A
+  base imported under another name, such as setuptools'
   `from distutils.core import Command as _Command`, or computed at run
   time, is not followed. A member that none of these classes defines
   stays unlinked, even if the project defines the name elsewhere: one
