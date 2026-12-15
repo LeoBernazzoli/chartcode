@@ -322,7 +322,16 @@ fn index_code(kg: &mut KnowledgeGraph, base_dir: &Path) -> (usize, usize) {
         .iter()
         .map(|file| (file.path.as_str(), file.imports.as_slice()))
         .collect();
-    // Each module once: many files name the same modules.
+    let parsed_imports = |modules: &HashSet<String>| -> HashMap<String, Vec<String>> {
+        modules
+            .iter()
+            .map(|module| {
+                let imports = imports_of.get(module.as_str()).copied().unwrap_or_default();
+                (module.clone(), imports.to_vec())
+            })
+            .collect()
+    };
+    // Each module once: many files read names through the same modules.
     let mut re_exports: HashMap<String, ReExports> = HashMap::new();
     for parsed_file in &parsed_files {
         let file = parsed_file.path.as_str();
@@ -331,12 +340,8 @@ fn index_code(kg: &mut KnowledgeGraph, base_dir: &Path) -> (usize, usize) {
             continue;
         }
         let qualifiers = project.qualifier_modules(parsed_file);
-        for module in modules_named(&qualifiers) {
-            if !re_exports.contains_key(module) {
-                let imports = imports_of.get(module.as_str()).copied().unwrap_or_default();
-                re_exports.insert(module.clone(), project.re_exports(module, imports));
-            }
-        }
+        let lookups = module_lookups(parsed_file, &qualifiers);
+        project.load_re_exports(lookups, &mut re_exports, parsed_imports);
         let scope = FileScope {
             imports: import_map.get(file),
             transitive: transitive_import_map.get(file),
@@ -379,22 +384,20 @@ pub fn reindex_file(kg: &mut KnowledgeGraph, base_dir: &Path, file: &str, source
 
     let project = Project::from_graph(kg, base_dir, file, &entity_ids);
     let imports = project.resolve_imports(file, &parsed.imports);
-    let qualifiers = project.qualifier_modules(&parsed);
-    let modules: HashSet<String> = modules_named(&qualifiers).cloned().collect();
-    let statements = recorded_imports(kg, &imports.union(&modules).cloned().collect());
+    let statements = recorded_imports(kg, &imports);
     let statements_of = |file: &str| statements.get(file).map(Vec::as_slice).unwrap_or_default();
     // Files one re-export away, as `transitive_imports` finds them.
     let transitive: HashSet<String> = imports
         .iter()
         .flat_map(|imported| project.resolve_imports(imported, statements_of(imported)))
         .collect();
-    let re_exports: HashMap<String, ReExports> = modules
-        .into_iter()
-        .map(|module| {
-            let re_exports = project.re_exports(&module, statements_of(&module));
-            (module, re_exports)
-        })
-        .collect();
+    let qualifiers = project.qualifier_modules(&parsed);
+    let mut re_exports = HashMap::new();
+    project.load_re_exports(
+        module_lookups(&parsed, &qualifiers),
+        &mut re_exports,
+        |modules| recorded_imports(kg, modules),
+    );
     let scope = FileScope {
         imports: Some(&imports),
         transitive: Some(&transitive),
@@ -706,6 +709,57 @@ impl Project {
         re_exports
     }
 
+    /// Add to `re_exports` what each Python module on the re-export chains
+    /// of `lookups` imports (see [`Project::re_exports`]), for
+    /// [`resolve_in_module`] to follow the chains. `lookups` are names read
+    /// through modules, as (module file, name), and `statements` gives the
+    /// import statements of modules: `init` takes them from the parsed
+    /// files, `reindex` from the graph. A module already in `re_exports`
+    /// is not read again.
+    ///
+    /// The modules are read level by level, since where a module gets a
+    /// name from is known only once its imports are read. Each module that
+    /// a lookup reaches in fewer than [`MAX_RE_EXPORT_DEPTH`] re-exports is
+    /// read, also past a module that defines the name: whether that
+    /// definition ends the lookup depends on the kinds the reference can
+    /// name.
+    fn load_re_exports<'a>(
+        &self,
+        lookups: impl IntoIterator<Item = (&'a str, &'a str)>,
+        re_exports: &mut HashMap<String, ReExports>,
+        mut statements: impl FnMut(&HashSet<String>) -> HashMap<String, Vec<String>>,
+    ) {
+        let owned = |(module, name): (&str, &str)| (module.to_string(), name.to_string());
+        let mut seen: HashSet<(String, String)> = lookups.into_iter().map(owned).collect();
+        let mut level: Vec<(String, String)> = seen.iter().cloned().collect();
+        // The modules of the last level are looked in, not read.
+        for _ in 0..MAX_RE_EXPORT_DEPTH {
+            let unread: HashSet<String> = level
+                .iter()
+                .map(|(module, _)| module)
+                .filter(|module| !re_exports.contains_key(*module))
+                .cloned()
+                .collect();
+            if !unread.is_empty() {
+                let mut imports = statements(&unread);
+                for module in unread {
+                    let module_imports = imports.remove(&module).unwrap_or_default();
+                    let module_re_exports = self.re_exports(&module, &module_imports);
+                    re_exports.insert(module, module_re_exports);
+                }
+            }
+            level = level
+                .iter()
+                .flat_map(|(module, name)| re_exports[module].sources_of(name))
+                .map(owned)
+                .filter(|lookup| seen.insert(lookup.clone()))
+                .collect();
+            if level.is_empty() {
+                break;
+            }
+        }
+    }
+
     /// Add the reference edges of a parsed file, from its file node: to the
     /// public module-level definitions of the modules it imports with `*`,
     /// and to the definition each reference resolves to (see
@@ -770,8 +824,7 @@ impl Project {
                         .copied()
                         .filter(|kind| imported_kinds.contains(kind))
                         .collect();
-                    let re_exports = scope.re_exports.get(module);
-                    resolve_in_module(name, &module_kinds, module, re_exports, &self.defs)
+                    resolve_in_module(name, &module_kinds, module, scope.re_exports, &self.defs)
                 }
                 // Defined outside the project.
                 Some(Some(QualifiedBy::External)) => None,
@@ -874,11 +927,19 @@ enum QualifiedBy {
     External,
 }
 
-/// The project module files among `qualifiers`.
-fn modules_named(qualifiers: &HashMap<String, QualifiedBy>) -> impl Iterator<Item = &String> {
-    qualifiers.values().filter_map(|qualified| match qualified {
-        QualifiedBy::Module(module_file) => Some(module_file),
-        QualifiedBy::External => None,
+/// The names that the references of a Python file read through a project
+/// module, each with the module's file: `(app/utils.py, slugify)` for
+/// `u.slugify()` after `import app.utils as u`. `qualifiers` are those of
+/// the file (see [`Project::qualifier_modules`]).
+fn module_lookups<'a>(
+    parsed_file: &'a ParsedCodeFile,
+    qualifiers: &'a HashMap<String, QualifiedBy>,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    parsed_file.references.iter().filter_map(|reference| {
+        match qualifiers.get(reference.qualifier.as_deref()?)? {
+            QualifiedBy::Module(module) => Some((module.as_str(), reference.target_name.as_str())),
+            QualifiedBy::External => None,
+        }
     })
 }
 
@@ -893,6 +954,25 @@ struct ReExports {
     wildcards: Vec<String>,
 }
 
+impl ReExports {
+    /// Where to look for `name` next, as (module file, name there), when
+    /// the module does not define it: the module that `from x import a as
+    /// name` imports it from, with `a`; else, for a public name, each
+    /// module imported with `*`, in order, since `*` imports public names
+    /// only.
+    fn sources_of<'a>(&'a self, name: &'a str) -> Vec<(&'a str, &'a str)> {
+        match self.names.get(name) {
+            Some((file, item)) => vec![(file.as_str(), item.as_str())],
+            None if !name.starts_with('_') => self
+                .wildcards
+                .iter()
+                .map(|file| (file.as_str(), name))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+}
+
 /// What the references of one source file can name, besides the file's
 /// own definitions: the scopes of [`resolve_reference`] and
 /// [`resolve_in_module`].
@@ -904,8 +984,9 @@ struct FileScope<'a> {
     /// Python: the qualifiers of the file's references that name a module
     /// (see [`Project::qualifier_modules`]).
     qualifiers: &'a HashMap<String, QualifiedBy>,
-    /// Python: what the modules in `qualifiers` import from other modules,
-    /// by module file.
+    /// Python: what each module on the re-export chains of the names read
+    /// through those modules imports from other modules, by module file
+    /// (see [`Project::load_re_exports`]).
     re_exports: &'a HashMap<String, ReExports>,
 }
 
@@ -1177,20 +1258,37 @@ fn resolve_reference(
     }
 }
 
+/// How many re-exports [`resolve_in_module`] follows a name through, at
+/// most. `httpx.MockTransport` takes two: `httpx/__init__.py` imports `*`
+/// from `httpx/_transports/__init__.py`, which imports `*` from
+/// `httpx/_transports/mock.py`. No name in httpx, matplotlib or torch
+/// takes more than two.
+const MAX_RE_EXPORT_DEPTH: usize = 8;
+
 /// The definition that a Python name qualified by a module names: `slugify`
 /// in `u.slugify()`, where `import app.utils as u` binds `u` to the module
 /// file `app/utils.py`. It is the module's own definition of the name, else
-/// the definition in the module that the module imports the name from, one
-/// level deep (see [`ReExports`]). Else there is none: the name is then
-/// re-exported from further away, defined by a compiled extension or set
-/// at run time, and a definition of the same name elsewhere in the project
-/// is more often another one. `kinds` are the kinds of module-level
-/// definition the reference can name.
-fn resolve_in_module(
-    target_name: &str,
+/// the definition in the module that the module imports the name from, and
+/// so on along the chain of re-exports (see [`ReExports::sources_of`]), up
+/// to [`MAX_RE_EXPORT_DEPTH`] re-exports away. `re_exports` holds what the
+/// modules on the chain import (see [`Project::load_re_exports`]).
+///
+/// The chains are followed depth first, in the order of the import
+/// statements, so that the first binding of a name wins at every level,
+/// as in [`Project::re_exports`]. A module is looked in once for each
+/// name, which stops cycles such as two modules that import `*` from each
+/// other.
+///
+/// If no module on the chain defines the name, there is no definition:
+/// the name is then defined by a compiled extension, such as `torch.float32`,
+/// or set at run time, and a definition of the same name elsewhere in the
+/// project is more often another one. `kinds` are the kinds of
+/// module-level definition the reference can name.
+fn resolve_in_module<'a>(
+    target_name: &'a str,
     kinds: &[&str],
-    module: &str,
-    re_exports: Option<&ReExports>,
+    module: &'a str,
+    re_exports: &'a HashMap<String, ReExports>,
     defs: &Definitions,
 ) -> Option<usize> {
     let defined_in = |name: &str, file: &str| {
@@ -1199,18 +1297,28 @@ fn resolve_in_module(
         defs.find(candidates, kinds, in_file)
             .map(|(first, _only)| first)
     };
-    defined_in(target_name, module).or_else(|| {
-        let re_exports = re_exports?;
-        match re_exports.names.get(target_name) {
-            Some((source_file, name)) => defined_in(name, source_file),
-            // `*` imports public names only.
-            None if !target_name.starts_with('_') => re_exports
-                .wildcards
-                .iter()
-                .find_map(|source_file| defined_in(target_name, source_file)),
-            None => None,
+    let mut visited: HashSet<(&str, &str)> = HashSet::new();
+    let mut stack = vec![(module, target_name, 0)];
+    while let Some((module, name, depth)) = stack.pop() {
+        if !visited.insert((module, name)) {
+            continue;
         }
-    })
+        if let Some(found) = defined_in(name, module) {
+            return Some(found);
+        }
+        if depth == MAX_RE_EXPORT_DEPTH {
+            continue;
+        }
+        // `Project::load_re_exports` reads every module a lookup reaches.
+        debug_assert!(re_exports.contains_key(module), "{module} not read");
+        let Some(module_re_exports) = re_exports.get(module) else {
+            continue;
+        };
+        // Last first, so that the first source is looked in first.
+        let sources = module_re_exports.sources_of(name).into_iter().rev();
+        stack.extend(sources.map(|(source, name)| (source, name, depth + 1)));
+    }
+    None
 }
 
 /// Definitions that a Python `from module import *` makes visible in a
@@ -3291,6 +3399,167 @@ fn skip_bom(mut builder: GitignoreBuilder) {
             without_ids(&kg),
             without_ids(&indexed_from_scratch(dir.path()))
         );
+    }
+
+    /// Index `files` in a new directory with `init`, check the graph with
+    /// `check`, then index each file again with `reindex` and check that
+    /// this gives the graph that `init` builds.
+    fn assert_init_and_reindex(files: &[(&str, &str)], check: impl Fn(&KnowledgeGraph)) {
+        let dir = tempdir().unwrap();
+        write_files(dir.path(), files);
+        let mut kg = indexed_from_scratch(dir.path());
+        check(&kg);
+        for (file, source) in files {
+            reindex_file(&mut kg, dir.path(), file, source);
+        }
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_follows_python_re_exports_through_several_modules() {
+        let user = "scripts/train.py";
+        let files = [
+            // As in httpx and torch: each name is re-exported twice
+            // before the module that defines it.
+            (
+                "web/__init__.py",
+                "from ._transports import *\nfrom web.autograd import no_grad as no_grad\n",
+            ),
+            (
+                "web/_transports/__init__.py",
+                "from .base import *\nfrom .mock import *\n",
+            ),
+            (
+                "web/_transports/base.py",
+                "class BaseTransport:\n    pass\n",
+            ),
+            (
+                "web/_transports/mock.py",
+                "from .base import BaseTransport\n\n\
+                 class MockTransport(BaseTransport):\n    pass\n",
+            ),
+            (
+                "web/autograd/__init__.py",
+                "from .grad_mode import no_grad\n",
+            ),
+            ("web/autograd/grad_mode.py", "class no_grad:\n    pass\n"),
+            ("web/nn/__init__.py", "from web.nn.modules import *\n"),
+            (
+                "web/nn/modules/__init__.py",
+                "from .module import Module\nfrom .activation import ReLU\n",
+            ),
+            ("web/nn/modules/module.py", "class Module:\n    pass\n"),
+            (
+                "web/nn/modules/activation.py",
+                "from .module import Module\n\nclass ReLU(Module):\n    pass\n",
+            ),
+            // A second definition of each name, which only the chain of
+            // re-exports tells apart.
+            (
+                "lib/copies.py",
+                "class MockTransport:\n    pass\n\nclass no_grad:\n    pass\n\n\
+                 class Module:\n    pass\n\nclass ReLU:\n    pass\n",
+            ),
+            (
+                user,
+                "import web\nfrom web import nn\n\n\
+                 web.MockTransport()\n\nwith web.no_grad():\n    pass\n\n\
+                 class Net(web.nn.Module):\n    pass\n\nnn.ReLU()\n",
+            ),
+        ];
+        assert_init_and_reindex(&files, |kg| {
+            let used_by_user = |name: &str, file: &str| {
+                referencing_files(kg, name, file).contains(&user.to_string())
+            };
+            assert!(used_by_user("MockTransport", "web/_transports/mock.py"));
+            assert!(used_by_user("no_grad", "web/autograd/grad_mode.py"));
+            assert!(used_by_user("Module", "web/nn/modules/module.py"));
+            assert!(used_by_user("ReLU", "web/nn/modules/activation.py"));
+            for name in ["MockTransport", "no_grad", "Module", "ReLU"] {
+                assert!(referencing_files(kg, name, "lib/copies.py").is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn test_bootstrap_keeps_the_rules_of_each_python_re_export_along_a_chain() {
+        let user = "scripts/use.py";
+        let files = [
+            (
+                "pkg/__init__.py",
+                "from .core import *\nfrom .core import _hidden as hidden\n\
+                 from pkg._C import *\n",
+            ),
+            (
+                "pkg/core/__init__.py",
+                "from .impl import *\nfrom .impl import _build as build_fast\n",
+            ),
+            (
+                "pkg/core/impl.py",
+                "def render():\n    pass\n\ndef _build():\n    pass\n\n\
+                 def _hidden():\n    pass\n\ndef _render_page():\n    pass\n",
+            ),
+            // Two modules that import `*` from each other.
+            ("pkg/a.py", "from .b import *\n"),
+            ("pkg/b.py", "from .a import *\n\ndef thing():\n    pass\n"),
+            // torch's dtypes come from its compiled `torch._C`; a class of
+            // the same name elsewhere is another thing.
+            ("pkg/_numpy/_dtypes.py", "class float32:\n    pass\n"),
+            (
+                user,
+                "import pkg\nfrom pkg import a\n\n\
+                 pkg.render()\npkg.build_fast()\npkg._render_page()\npkg.hidden()\n\
+                 a.thing()\na.missing()\npkg.float32\n",
+            ),
+        ];
+        assert_init_and_reindex(&files, |kg| {
+            let impl_users = |name: &str| referencing_files(kg, name, "pkg/core/impl.py");
+            // `*` imports public names, at every level.
+            assert!(impl_users("render").contains(&user.to_string()));
+            // `from x import a as name` maps `name` to `a`, also further
+            // down a chain: `build_fast` is public where `*` imports it.
+            assert!(impl_users("_build").contains(&user.to_string()));
+            // `_render_page` is private, so `*` does not import it, and
+            // neither does it import `_hidden` into pkg/core.
+            assert!(!impl_users("_render_page").contains(&user.to_string()));
+            assert!(!impl_users("_hidden").contains(&user.to_string()));
+            // Through a cycle of `*` imports.
+            assert!(referencing_files(kg, "thing", "pkg/b.py").contains(&user.to_string()));
+            assert!(referencing_files(kg, "float32", "pkg/_numpy/_dtypes.py").is_empty());
+        });
+    }
+
+    #[test]
+    fn test_bootstrap_follows_python_re_exports_a_bounded_number_of_times() {
+        // m0 imports `*` from m1, and so on to the last module, which
+        // defines `leaf`: m1 is MAX_RE_EXPORT_DEPTH re-exports away from
+        // it, m0 one more.
+        let last = MAX_RE_EXPORT_DEPTH + 1;
+        let mut sources: Vec<(String, String)> = (0..last)
+            .map(|k| {
+                (
+                    format!("deep/m{k}.py"),
+                    format!("from .m{} import *\n", k + 1),
+                )
+            })
+            .collect();
+        sources.push((format!("deep/m{last}.py"), "def leaf():\n    pass\n".into()));
+        sources.push(("deep/__init__.py".into(), String::new()));
+        let (near, far) = ("scripts/near.py", "scripts/far.py");
+        sources.push((near.into(), "from deep import m1\n\nm1.leaf()\n".into()));
+        sources.push((far.into(), "from deep import m0\n\nm0.leaf()\n".into()));
+        let files: Vec<(&str, &str)> = sources
+            .iter()
+            .map(|(path, source)| (path.as_str(), source.as_str()))
+            .collect();
+        assert_init_and_reindex(&files, |kg| {
+            let users = referencing_files(kg, "leaf", &format!("deep/m{last}.py"));
+            assert!(users.contains(&near.to_string()));
+            assert!(!users.contains(&far.to_string()));
+        });
     }
 
     #[test]
