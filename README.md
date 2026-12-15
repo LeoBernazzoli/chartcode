@@ -96,6 +96,7 @@ What the resolver handles:
 - Kinds of definition: Spring's `view().name(...)` is not a call of a field `name`, and in `public Basket Basket { get; set; }` the type `Basket` is not the property
 - Named and wildcard imports: `from models import User`, `from ._exceptions import *`
 - Relative imports, also from parent directories: `from ..models import User`, `import { helper } from '../utils'`
+- Import paths with an extension, including the `.js` name of a TypeScript file: `import { db } from './db.js'` loads `db.ts`
 - Monorepo package imports: `import { TRPCError } from '@trpc/server'`
 - Re-exports one level deep (A imports B, which re-exports from C)
 - TypeScript export specifiers: `export { TRPCError }`
