@@ -1912,6 +1912,74 @@ def run(objects: list) -> None:
         }
     }
 
+    #[test]
+    fn test_bootstrap_python_keywords_write_fields_only_when_constructing() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "app/shapes.py",
+                    "\
+class Thing:
+    def __init__(self, width: int = 0):
+        self.width = width
+
+    def resize(self, width: int) -> None:
+        pass
+",
+                ),
+                (
+                    "app/build.py",
+                    "\
+from app.shapes import Thing
+
+
+def build() -> Thing:
+    return Thing(width=1)
+",
+                ),
+                (
+                    "app/resize.py",
+                    "\
+from app.shapes import Thing
+
+
+def shrink(obj: Thing) -> None:
+    obj.resize(width=1)
+",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+        let written_by = |file: &str| -> Vec<String> {
+            let file = node_in(&kg, file, file).unwrap();
+            let mut written: Vec<String> = kg
+                .edges
+                .iter()
+                .filter(|edge| edge.from == file && edge.relation_type == "writes")
+                .map(|edge| kg.get_node(edge.to).unwrap().name.clone())
+                .collect();
+            written.sort();
+            written
+        };
+
+        // `Thing(width=1)` constructs a `Thing`: the keyword writes its
+        // field. In `obj.resize(width=1)` it names a parameter of the
+        // method and writes nothing, though the call links to the method.
+        assert_eq!(written_by("app/build.py"), ["Thing.width"]);
+        assert!(written_by("app/resize.py").is_empty());
+        assert_eq!(
+            referencing_files(&kg, "Thing.width", "app/shapes.py"),
+            ["app/build.py", "app/shapes.py"]
+        );
+        assert_eq!(
+            referencing_files(&kg, "resize", "app/shapes.py"),
+            ["app/resize.py"]
+        );
+    }
+
     const LIB_INDEX_TS: &str = "\
 import { Client } from './client';
 export { Client };
