@@ -732,25 +732,34 @@ fn namespace_package_submodules(
         .collect()
 }
 
-/// The names in a `from package import a, b` statement that can be
+/// The names in a Python `from package import a, b` statement that can be
 /// modules: those that start with a lowercase letter, since capitalized
-/// names are classes. Only the first line of the statement is read.
-fn imported_module_names(import_text: &str) -> Vec<&str> {
-    let first_line = import_text.lines().next().unwrap_or("");
-    if !first_line.contains(" import ") || first_line.starts_with("import ") {
+/// names are classes. The names can be in parentheses over several lines,
+/// with comments, or go on after a backslash, and `a as b` names `a`.
+fn imported_module_names(import_text: &str) -> Vec<String> {
+    let Some((_, names)) = import_text
+        .strip_prefix("from ")
+        .and_then(|statement| statement.split_once(" import"))
+    else {
         return Vec::new();
-    }
-    let names = first_line.split(" import ").last().unwrap_or("");
-    names
+    };
+    let lines: Vec<&str> = names
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or(""))
+        .collect();
+    lines
+        .join(" ")
         .split(',')
-        .map(|part| {
-            part.split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches('(')
-                .trim()
+        .filter_map(|name| {
+            // The name is the first word: `(a`, `a as b`, `a \`.
+            name.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '\\'))
+                .find(|word| !word.is_empty())
         })
-        .filter(|name| name.chars().next().is_some_and(|c| c.is_lowercase()))
+        .filter(|name| {
+            name.starts_with(char::is_lowercase)
+                && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        })
+        .map(String::from)
         .collect()
 }
 
@@ -1628,6 +1637,43 @@ mod tests {
     }
 
     #[test]
+    fn test_imported_module_names_are_read_from_every_line() {
+        assert_eq!(
+            imported_module_names("from pkg import console, sub"),
+            ["console", "sub"]
+        );
+        // In parentheses, on one line or over several, with comments and a
+        // trailing comma, as in setuptools' `dist.py`.
+        assert_eq!(
+            imported_module_names("from pkg import (console, sub)"),
+            ["console", "sub"]
+        );
+        assert_eq!(
+            imported_module_names("from . import (  # output\n    console,\n    sub,  # parts\n)"),
+            ["console", "sub"]
+        );
+        // After a backslash, and with `as` on the same line or the next.
+        assert_eq!(
+            imported_module_names("from pkg import console, \\\n    sub"),
+            ["console", "sub"]
+        );
+        assert_eq!(
+            imported_module_names(
+                "from pkg import (\n    console as out,\n    sub\n    as part,\n)"
+            ),
+            ["console", "sub"]
+        );
+        // Classes and `*` are not modules, and `import pkg` names none.
+        assert_eq!(
+            imported_module_names("from pkg import (\n    Console,\n    sub,\n)"),
+            ["sub"]
+        );
+        assert!(imported_module_names("from pkg import *").is_empty());
+        assert!(imported_module_names("import pkg.console").is_empty());
+        assert!(imported_module_names("import { console } from './pkg'").is_empty());
+    }
+
+    #[test]
     fn test_entity_lookup_keys_include_short_name_once() {
         assert_eq!(entity_lookup_keys("Node"), vec!["Node".to_string()]);
         assert_eq!(
@@ -2020,6 +2066,44 @@ class OwnerController {
             ["compilers/C/unix.py"]
         );
         assert!(referencing_files(&kg, "Compiler", "legacy/base.py").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_finds_submodules_imported_over_several_lines() {
+        let dir = tempdir().unwrap();
+        // As in setuptools' `dist.py`, one name per line in parentheses.
+        // Two definitions of each class, so that only the import can pick
+        // one.
+        let console = "class Console:\n    pass\n";
+        let table = "class Table:\n    pass\n";
+        write_files(
+            dir.path(),
+            &[
+                ("rich/__init__.py", "def inspect(obj):\n    return obj\n"),
+                ("rich/console.py", console),
+                ("rich/table.py", table),
+                ("lib/console.py", console),
+                ("lib/table.py", table),
+                (
+                    "report.py",
+                    "from rich import (  # output\n    console,\n    table,\n)\n\n\n\
+                     def show():\n    console.Console()\n    table.Table()\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            referencing_files(&kg, "Console", "rich/console.py"),
+            ["report.py"]
+        );
+        assert_eq!(
+            referencing_files(&kg, "Table", "rich/table.py"),
+            ["report.py"]
+        );
+        assert!(referencing_files(&kg, "Console", "lib/console.py").is_empty());
+        assert!(referencing_files(&kg, "Table", "lib/table.py").is_empty());
     }
 
     #[test]
