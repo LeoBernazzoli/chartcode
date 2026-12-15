@@ -441,7 +441,11 @@ fn extract_entity_universal(
         _ => name,
     };
 
-    let sig = first_line(node_text(node, source)).trim().to_string();
+    let header = match style {
+        LangStyle::Python if kind == "class_definition" => python_class_header(node, source),
+        _ => None,
+    };
+    let sig = header.unwrap_or_else(|| first_line(node_text(node, source)).trim().to_string());
     let def = if entity_type != "Field" {
         if let Some(t) = parent_type {
             member_definition(t, &name, &sig)
@@ -460,6 +464,149 @@ fn extract_entity_universal(
         line_start: node.start_position().row + 1,
         line_end: node.end_position().row + 1,
     });
+}
+
+/// The header of a Python class whose base classes go on past its first
+/// line, joined into one line without comments: `class Url(Base, Other):`.
+/// The first line of any other class names all of its bases, and is its
+/// definition. [`base_classes`] reads them back.
+fn python_class_header(class: &tree_sitter::Node, source: &[u8]) -> Option<String> {
+    let superclasses = class.child_by_field_name("superclasses")?;
+    if superclasses.end_position().row == class.start_position().row {
+        return None;
+    }
+    let one_line = |node: &tree_sitter::Node| {
+        node_text(node, source)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let name = node_text(&class.child_by_field_name("name")?, source);
+    let type_parameters = class
+        .child_by_field_name("type_parameters")
+        .map(|parameters| one_line(&parameters))
+        .unwrap_or_default();
+    let mut cursor = superclasses.walk();
+    let arguments: Vec<String> = superclasses
+        .named_children(&mut cursor)
+        .filter(|argument| argument.kind() != "comment")
+        .map(|argument| one_line(&argument))
+        .collect();
+    Some(format!(
+        "class {name}{type_parameters}({}):",
+        arguments.join(", ")
+    ))
+}
+
+/// The base classes that the definition of a class names, as written,
+/// from left to right and once each. Only Python classes record theirs
+/// (see [`python_definition_bases`]); `file` tells the language.
+pub fn base_classes<'a>(file: &str, entity_type: &str, definition: &'a str) -> Vec<&'a str> {
+    match language_of(file) {
+        Some(LangStyle::Python) if entity_type == "Struct" => python_definition_bases(definition),
+        _ => Vec::new(),
+    }
+}
+
+/// The base classes that the definition of a Python class names: `Base`,
+/// `module.Base`, and `Base` for `Base[T]`. Keyword arguments such as
+/// `metaclass=Meta`, `*bases` and calls such as `with_metaclass(Meta,
+/// Base)` name none.
+///
+/// The definition is the class's header (see [`python_class_header`]),
+/// after `Outer::Inner — ` for a class nested in another one.
+fn python_definition_bases(definition: &str) -> Vec<&str> {
+    let header = if definition.starts_with("class ") {
+        definition
+    } else {
+        definition
+            .split_once(" — ")
+            .map_or("", |(_, signature)| signature)
+    };
+    let Some(after_class) = header.strip_prefix("class ") else {
+        return Vec::new();
+    };
+    let after_name = after_class
+        .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
+        .trim_start();
+    // Type parameters, as in `class Box[T: (int, str)](Base):`.
+    let after_parameters = if after_name.starts_with('[') {
+        match bracketed(after_name) {
+            Some((_, rest)) => rest.trim_start(),
+            None => return Vec::new(),
+        }
+    } else {
+        after_name
+    };
+    if !after_parameters.starts_with('(') {
+        return Vec::new();
+    }
+    let Some((arguments, _)) = bracketed(after_parameters) else {
+        return Vec::new();
+    };
+    let mut bases: Vec<&str> = Vec::new();
+    for base in top_level_items(arguments)
+        .into_iter()
+        .filter_map(python_base_path)
+    {
+        if !bases.contains(&base) {
+            bases.push(base);
+        }
+    }
+    bases
+}
+
+/// The dotted name of the class that an argument of a Python `class`
+/// statement gives, if it is one: `module.Base` for `module.Base[T]`.
+fn python_base_path(argument: &str) -> Option<&str> {
+    let path = argument.split('[').next()?.trim();
+    let is_identifier = |part: &str| {
+        part.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    path.split('.').all(is_identifier).then_some(path)
+}
+
+/// The text inside the brackets that `text` starts with, and the text
+/// after them, if they are closed: `("a, (b)", ":")` for `(a, (b)):`.
+fn bracketed(text: &str) -> Option<(&str, &str)> {
+    if !text.starts_with(['(', '[', '{']) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&text[1..i], &text[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The parts of `text` between the commas outside brackets.
+fn top_level_items(text: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                items.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&text[start..]);
+    items
 }
 
 fn find_variable_declarator_name(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
@@ -2838,6 +2985,109 @@ class sdist(orig.sdist):
                 (19, RefType::ReadsField, "files", &["sdist"]),
             ])
         );
+    }
+
+    /// Each class that the Python `code` defines, with its definition and
+    /// the bases [`base_classes`] reads from it.
+    fn python_classes(code: &str, path: &str) -> Vec<(String, String, Vec<String>)> {
+        let (entities, _) = parse_file(code, path);
+        entities
+            .into_iter()
+            .filter(|e| e.entity_type == "Struct")
+            .map(|e| {
+                let bases = base_classes(path, &e.entity_type, &e.definition)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                (e.name, e.definition, bases)
+            })
+            .collect()
+    }
+
+    fn classes(expected: &[(&str, &str, &[&str])]) -> Vec<(String, String, Vec<String>)> {
+        expected
+            .iter()
+            .map(|(name, definition, bases)| {
+                let bases = bases.iter().map(|base| base.to_string()).collect();
+                (name.to_string(), definition.to_string(), bases)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_python_class_definitions_name_their_bases_in_any_module() {
+        // `User` derives from `Model`, which derives from `Record`: each
+        // class's definition names its bases, wherever they are defined,
+        // so that a lookup can go on from `Model` in the module that
+        // defines it.
+        let users = "from app.models import Model\n\n\nclass User(Model):\n    pass\n";
+        let models = "from app.records import Record\n\n\nclass Model(Record):\n    pass\n";
+        assert_eq!(
+            python_classes(users, "app/users.py"),
+            classes(&[("User", "class User(Model):", &["Model"])])
+        );
+        assert_eq!(
+            python_classes(models, "app/models.py"),
+            classes(&[("Model", "class Model(Record):", &["Record"])])
+        );
+    }
+
+    #[test]
+    fn test_base_classes_reads_each_form_of_python_base() {
+        // Dotted and generic bases, keywords, `*bases` and calls; a
+        // nested class; bases on lines of their own, with a comment;
+        // type parameters; no bases.
+        let code = r#"class Widget(Base, mixins.Mixin, Generic[T], Base, metaclass=Meta):  # noqa
+    class Meta(Base.Meta):
+        pass
+
+
+class Url(
+    Base,  # scheme, host
+    namedtuple("Url", ["scheme", "host"]),
+):
+    pass
+
+
+class Box[T: (int, str)](Base, *extra):
+    pass
+
+
+class Plain:
+    pass
+
+
+class Empty():
+    pass
+"#;
+        assert_eq!(
+            python_classes(code, "app/widgets.py"),
+            classes(&[
+                (
+                    "Widget",
+                    "class Widget(Base, mixins.Mixin, Generic[T], Base, metaclass=Meta):  # noqa",
+                    &["Base", "mixins.Mixin", "Generic"]
+                ),
+                (
+                    "Meta",
+                    "Widget::Meta — class Meta(Base.Meta):",
+                    &["Base.Meta"]
+                ),
+                (
+                    "Url",
+                    "class Url(Base, namedtuple(\"Url\", [\"scheme\", \"host\"])):",
+                    &["Base"]
+                ),
+                ("Box", "class Box[T: (int, str)](Base, *extra):", &["Base"]),
+                ("Plain", "class Plain:", &[]),
+                ("Empty", "class Empty():", &[]),
+            ])
+        );
+        // A header cut off before its bases end names none, and only
+        // Python classes are read.
+        assert!(base_classes("app/url.py", "Struct", "class Url(").is_empty());
+        assert!(base_classes("app/url.py", "Function", "def Url(Base):").is_empty());
+        assert!(base_classes("src/url.ts", "Struct", "class Url(Base) {").is_empty());
     }
 
     #[test]
