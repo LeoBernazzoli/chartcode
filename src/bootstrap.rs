@@ -343,8 +343,9 @@ impl Project {
     }
 
     /// Add the reference edges of a parsed file, from its file node: to the
-    /// public definitions of the modules it imports with `*`, and to the
-    /// definition each reference resolves to (see [`resolve_reference`]).
+    /// public module-level definitions of the modules it imports with `*`,
+    /// and to the definition each reference resolves to (see
+    /// [`resolve_reference`]).
     fn add_reference_edges(
         &self,
         kg: &mut KnowledgeGraph,
@@ -357,10 +358,19 @@ impl Project {
         let Some(language) = treesitter::language_of(file) else {
             return;
         };
+        // The names an import makes visible are those a type use can name:
+        // in Python, classes, functions and module-level constants.
+        let imported_kinds = treesitter::RefType::UsesType.target_kinds(language);
         for imp in &parsed_file.imports {
-            for target_id in
-                wildcard_import_targets(imp, file, &self.packages, &self.files, &self.defs)
-            {
+            let targets = wildcard_import_targets(
+                imp,
+                file,
+                imported_kinds,
+                &self.packages,
+                &self.files,
+                &self.defs,
+            );
+            for target_id in targets {
                 add_reference_edge(kg, file_node_id, target_id, "uses_type", file);
             }
         }
@@ -599,10 +609,13 @@ fn resolve_reference(
 }
 
 /// Definitions that a Python `from module import *` makes visible in a
-/// file: the public (not `_`-prefixed) definitions of the imported file.
+/// file: the public (not `_`-prefixed) definitions of the imported file
+/// that are of one of `kinds`. Not methods or class attributes, which are
+/// reached through their class.
 fn wildcard_import_targets(
     import_text: &str,
     file: &str,
+    kinds: &[&str],
     package_map: &HashMap<String, String>,
     all_files: &HashSet<String>,
     defs: &Definitions,
@@ -627,9 +640,7 @@ fn wildcard_import_targets(
         .flatten()
         .map(|&idx| &defs.entities[idx])
         .filter(|entity| {
-            entity.node_type != "File"
-                && entity.node_type != "Import"
-                && !entity.name.starts_with('_')
+            kinds.contains(&entity.node_type.as_str()) && !entity.name.starts_with('_')
         })
         .map(|entity| entity.id)
         .collect()
@@ -2038,5 +2049,48 @@ func (mx *Mux) Routes() []Route {
         assert!(references_to_entity(&kg, "HandlerFunc").is_empty());
         // `[]Route` names a type, not the method `Route` in the same file.
         assert!(referencing_files(&kg, "Route", "mux.go").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_wildcard_import_names_module_level_definitions() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "pkg/_models.py",
+                    r#"
+TIMEOUT = 5
+
+
+class Client:
+    timeout = TIMEOUT
+
+    def send(self):
+        pass
+
+
+def request():
+    pass
+
+
+def _helper():
+    pass
+"#,
+                ),
+                ("pkg/__init__.py", "from ._models import *\n"),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        let from_init = refs(&[("pkg/__init__.py", "uses_type")]);
+        assert_eq!(references_to_entity(&kg, "TIMEOUT"), from_init);
+        assert_eq!(references_to_entity(&kg, "Client"), from_init);
+        assert_eq!(references_to_entity(&kg, "request"), from_init);
+        // Members are reached through their class, and `_helper` is private.
+        assert!(references_to_entity(&kg, "Client.timeout").is_empty());
+        assert!(references_to_entity(&kg, "send").is_empty());
+        assert!(references_to_entity(&kg, "_helper").is_empty());
     }
 }
