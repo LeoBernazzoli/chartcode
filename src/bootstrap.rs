@@ -701,53 +701,123 @@ impl Definitions {
     /// The classes in which a reference through the receiver of a method
     /// of `class`, in `file`, looks for a member, as indexes into
     /// `entities`: the class, then its base classes, theirs, and so on, in
-    /// the order Python looks for an attribute in them: depth first, from
-    /// left to right. Python's order differs from it only when two bases
-    /// share a base of their own.
+    /// the order Python looks for an attribute in them, its method
+    /// resolution order. When the bases found admit no such order, which
+    /// Python would refuse, they come depth first, from left to right.
     ///
     /// The class is looked up in `file`, and the bases of each class in the
     /// module that defines it, which can be another one (see
-    /// [`Self::in_scope`]), by their last name: `Base` for `module.Base`.
+    /// [`Self::base_classes`]).
+    fn lineage(&self, class: &str, file: &str, scopes: &dyn Scopes) -> Vec<usize> {
+        match self.in_scope(class, CLASS_KINDS, file, scopes.of(file)) {
+            Some(class) => self.linearize(class, scopes, &mut Vec::new(), &mut HashMap::new()),
+            None => Vec::new(),
+        }
+    }
+
+    /// The lineage of `class`, an index into `entities`, without the
+    /// classes of `within`, whose lineages are being worked out: a class
+    /// that comes back is left out, such as `orig.sdist` in `class
+    /// sdist(orig.sdist)`, which its name cannot tell apart from the class
+    /// itself. `done` holds the lineages worked out so far.
+    fn linearize(
+        &self,
+        class: usize,
+        scopes: &dyn Scopes,
+        within: &mut Vec<usize>,
+        done: &mut HashMap<usize, Vec<usize>>,
+    ) -> Vec<usize> {
+        if let Some(lineage) = done.get(&class) {
+            return lineage.clone();
+        }
+        within.push(class);
+        let bases: Vec<usize> = self
+            .base_classes(class, scopes)
+            .into_iter()
+            .filter(|&base| !within.iter().any(|&outer| self.same_class(outer, base)))
+            .collect();
+        let mut orders: Vec<Vec<usize>> = bases
+            .iter()
+            .map(|&base| self.linearize(base, scopes, within, done))
+            .collect();
+        within.pop();
+        orders.push(bases);
+        let mut lineage = vec![class];
+        lineage.extend(self.merge(&orders));
+        done.insert(class, lineage.clone());
+        lineage
+    }
+
+    /// The classes of `orders`, the lineages of the bases of a class and
+    /// then the bases themselves, in an order that keeps the order of each
+    /// (the C3 merge of Python's method resolution order): the first head
+    /// of an order that is in the tail of none, and so on. If there is no
+    /// such order, the classes in the order they first come in `orders`.
+    fn merge(&self, orders: &[Vec<usize>]) -> Vec<usize> {
+        let mut merged: Vec<usize> = Vec::new();
+        let mut rest: Vec<&[usize]> = orders.iter().map(Vec::as_slice).collect();
+        loop {
+            rest.retain(|order| !order.is_empty());
+            let in_no_tail = |&&class: &&usize| {
+                rest.iter()
+                    .all(|order| !order[1..].iter().any(|&c| self.same_class(c, class)))
+            };
+            let Some(&head) = rest.iter().map(|order| &order[0]).find(in_no_tail) else {
+                break;
+            };
+            merged.push(head);
+            for order in &mut rest {
+                if self.same_class(order[0], head) {
+                    *order = &order[1..];
+                }
+            }
+        }
+        if rest.is_empty() {
+            return merged;
+        }
+        let mut lineage: Vec<usize> = Vec::new();
+        for &class in orders.iter().flatten() {
+            if !lineage.iter().any(|&seen| self.same_class(seen, class)) {
+                lineage.push(class);
+            }
+        }
+        lineage
+    }
+
+    /// The classes that the bases of `class`, an index into `entities`,
+    /// name, once each, looked up from the module that defines it (see
+    /// [`Self::in_scope`]) by their last name: `Base` for `module.Base`.
     /// A base that a module qualifies, such as `unix.Compiler`, is a class
     /// of another module, so it is not looked for in the module itself,
     /// which can define a class of that name: `class Compiler(unix.Compiler)`.
-    /// Two classes of one module with the same name share their bases, as
-    /// they share their members.
-    /// A class that comes back is left out, such as `orig.sdist` in `class
-    /// sdist(orig.sdist)`, which its name cannot tell apart from the class
-    /// itself.
-    fn lineage(&self, class: &str, file: &str, scopes: &dyn Scopes) -> Vec<usize> {
-        let mut lineage: Vec<usize> = Vec::new();
-        let mut pending: Vec<usize> = self
-            .in_scope(class, CLASS_KINDS, file, scopes.of(file))
-            .into_iter()
-            .collect();
-        while let Some(next) = pending.pop() {
-            let entity = &self.entities[next];
-            let seen = lineage.iter().any(|&seen| {
-                let seen = &self.entities[seen];
-                seen.name == entity.name && seen.file == entity.file
-            });
-            if seen {
-                continue;
+    fn base_classes(&self, class: usize, scopes: &dyn Scopes) -> Vec<usize> {
+        let entity = &self.entities[class];
+        let scope = scopes.of(&entity.file);
+        let mut bases: Vec<usize> = Vec::new();
+        for base in self.bases_of(entity) {
+            let found = match base.rsplit_once('.') {
+                Some((qualifier, name)) if names_a_module(qualifier) => self
+                    .by_lookup
+                    .get(name)
+                    .and_then(|candidates| self.beyond_file(name, candidates, CLASS_KINDS, scope)),
+                Some((_, name)) => self.in_scope(name, CLASS_KINDS, &entity.file, scope),
+                None => self.in_scope(base, CLASS_KINDS, &entity.file, scope),
+            };
+            if let Some(found) = found
+                && !bases.iter().any(|&seen| self.same_class(seen, found))
+            {
+                bases.push(found);
             }
-            lineage.push(next);
-            let scope = scopes.of(&entity.file);
-            let bases: Vec<usize> = self
-                .bases_of(entity)
-                .into_iter()
-                .filter_map(|base| match base.rsplit_once('.') {
-                    Some((qualifier, name)) if names_a_module(qualifier) => {
-                        let candidates = self.by_lookup.get(name)?;
-                        self.beyond_file(name, candidates, CLASS_KINDS, scope)
-                    }
-                    Some((_, name)) => self.in_scope(name, CLASS_KINDS, &entity.file, scope),
-                    None => self.in_scope(base, CLASS_KINDS, &entity.file, scope),
-                })
-                .collect();
-            pending.extend(bases.into_iter().rev());
         }
-        lineage
+        bases
+    }
+
+    /// Whether `a` and `b`, indexes into `entities`, are one class: two
+    /// classes of one module with the same name are, as they share their
+    /// bases and members.
+    fn same_class(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (&self.entities[a], &self.entities[b]);
+        a.name == b.name && a.file == b.file
     }
 
     /// The bases that the classes named like `class` in its file name,
@@ -2920,6 +2990,98 @@ class sdist(orig.sdist):
         assert_eq!(
             references_from(&kg, "app/sdist.py"),
             named(&[("calls", "sdist.files"), ("reads", "sdist")])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_python_lineage_follows_the_method_resolution_order() {
+        let dir = tempdir().unwrap();
+        // `Unix` derives from two classes that derive from `Base`: Python
+        // looks in `Defaults` before `Base`, which a search depth first
+        // would reach through `Mixin`. `Odd` derives from two classes that
+        // order `First` and `Second` both ways, which Python refuses: the
+        // search goes depth first.
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "app/api.py",
+                    "\
+class Base:
+    def path(self):
+        pass
+",
+                ),
+                (
+                    "app/mixin.py",
+                    "\
+from app.api import Base
+
+
+class Mixin(Base):
+    def name(self):
+        pass
+",
+                ),
+                (
+                    "app/unix.py",
+                    "\
+from app.api import Base
+from app.mixin import Mixin
+
+
+class Defaults(Base):
+    def path(self):
+        pass
+
+
+class Unix(Mixin, Defaults):
+    def run(self):
+        return self.path()
+",
+                ),
+                (
+                    "app/odd.py",
+                    "\
+class First:
+    def path(self):
+        pass
+
+
+class Second:
+    def path(self):
+        pass
+
+
+class Ahead(First, Second):
+    pass
+
+
+class Behind(Second, First):
+    pass
+
+
+class Odd(Ahead, Behind):
+    def run(self):
+        return self.path()
+",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            references_from(&kg, "app/unix.py"),
+            named(&[
+                ("calls", "Defaults.path"),
+                ("uses_type", "Base"),
+                ("uses_type", "Defaults"),
+                ("uses_type", "Mixin")
+            ])
+        );
+        assert!(
+            references_from(&kg, "app/odd.py").contains(&("calls".into(), "First.path".into()))
         );
     }
 
