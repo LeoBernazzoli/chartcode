@@ -468,19 +468,18 @@ impl Definitions {
         kinds.iter().position(|kind| *kind == node_type)
     }
 
-    /// The one of `candidates`, defined in a file that `in_scope` accepts,
-    /// whose kind comes first in `kinds`; the first of them if several
-    /// have that kind.
+    /// The one of `candidates` that `in_scope` accepts whose kind comes
+    /// first in `kinds`; the first of them if several have that kind.
     fn find(
         &self,
         candidates: &[usize],
         kinds: &[&str],
-        in_scope: impl Fn(&str) -> bool,
+        in_scope: impl Fn(usize) -> bool,
     ) -> Option<usize> {
         candidates
             .iter()
             .copied()
-            .filter(|&idx| in_scope(&self.entities[idx].file))
+            .filter(|&idx| in_scope(idx))
             .filter_map(|idx| Some((self.kind_rank(idx, kinds)?, idx)))
             .min_by_key(|&(rank, _)| rank)
             .map(|(_, idx)| idx)
@@ -643,11 +642,11 @@ fn resolve_reference(
     let candidates = defs.by_lookup.get(target_name)?;
     let defined_in = |files: Option<&HashSet<String>>| {
         let files = files?;
-        defs.find(candidates, kinds, |candidate_file| {
-            files.contains(candidate_file)
+        defs.find(candidates, kinds, |idx| {
+            files.contains(&defs.entities[idx].file)
         })
     };
-    defs.find(candidates, kinds, |candidate_file| candidate_file == file)
+    defs.find(candidates, kinds, |idx| defs.entities[idx].file == file)
         .or_else(|| defined_in(imports))
         .or_else(|| defined_in(transitive_imports))
         .or_else(|| {
