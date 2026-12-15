@@ -55,9 +55,10 @@ flowchart LR
    from the file that contains them. Each reference is resolved in the
    closest scope that defines the name: the same file, then the files it
    imports (in Python, TypeScript, JavaScript and Rust, including monorepo
-   package names and one level of re-exports), then the whole project, but
-   only if the name has at least four characters and is defined exactly
-   once there. Anything still ambiguous stays unlinked rather than guessed.
+   package names, the crates of a Cargo workspace and one level of
+   re-exports), then the whole project, but only if the name has at least
+   four characters and is defined exactly once there. Anything still
+   ambiguous stays unlinked rather than guessed.
    An import that several files could satisfy, such as two `utils.py`,
    goes to the one nearest the importing file, and files are read in name
    order, so indexing the same commit twice gives the same graph. A Python
@@ -91,6 +92,7 @@ What the resolver handles:
 - Named and wildcard imports: `from models import User`, `from ._exceptions import *`
 - Relative imports, also from parent directories: `from ..models import User`, `import { helper } from '../utils'`
 - Monorepo package imports: `import { TRPCError } from '@trpc/server'`
+- Rust `use` paths, module by module, also into the other crates of a Cargo workspace: `use crate::flags::defs::Flag`, `use ignore::gitignore::{Gitignore, GitignoreBuilder}`
 - Re-exports one level deep (A imports B, which re-exports from C)
 - TypeScript export specifiers: `export { TRPCError }`
 
@@ -204,8 +206,9 @@ and the accuracy benchmark.
   is in scope, no edge is created; if two of them are in scope, the
   reference links only to the first in path order. Java, C# and Go
   imports are not followed, so in those languages only the same file is
-  in scope. Rust paths into another crate of a workspace, such as
-  `use ignore::gitignore::Gitignore`, are not followed either.
+  in scope. Rust `use` paths are followed through module files, but not
+  through `#[path]` attributes, `extern crate` aliases or renamed
+  dependencies.
 - **Project-wide matches can be wrong.** The last resolution step links
   any use of a name with a single definition in the project, even where
   the code means a library member of the same name. In spring-petclinic,
