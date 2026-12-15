@@ -161,7 +161,7 @@ struct IndexedEntity {
     node_type: String,
     file: String,
     /// The class or other type that the definition is a member of, for a
-    /// field or a method (see [`treesitter::member_owner`]).
+    /// field, a method or a nested class (see [`treesitter::member_owner`]).
     owner: Option<String>,
     /// The base classes that the definition of a class names (see
     /// [`treesitter::base_classes`]).
@@ -2904,6 +2904,42 @@ class sdist(orig.sdist):
             references_from(&kg, "app/sdist.py"),
             named(&[("calls", "sdist.files"), ("reads", "sdist")])
         );
+    }
+
+    #[test]
+    fn test_bootstrap_python_self_names_a_class_that_its_class_defines() {
+        let dir = tempdir().unwrap();
+        // The module defines an `Error` before `Client`, whose body defines
+        // its own.
+        write_files(
+            dir.path(),
+            &[(
+                "app/client.py",
+                "\
+class Error(Exception):
+    pass
+
+
+class Client:
+    class Error(Exception):
+        pass
+
+    def fail(self):
+        raise self.Error()
+",
+            )],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        let file = node_in(&kg, "app/client.py", "app/client.py").unwrap();
+        let called: Vec<&str> = kg
+            .edges
+            .iter()
+            .filter(|edge| edge.from == file && edge.relation_type == "calls")
+            .map(|edge| kg.get_node(edge.to).unwrap().definition.as_str())
+            .collect();
+        assert_eq!(called, ["Client::Error — class Error(Exception):"]);
     }
 
     #[test]

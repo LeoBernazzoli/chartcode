@@ -1663,13 +1663,14 @@ fn member_definition(owner: &str, name: &str, signature: &str) -> String {
     format!("{owner}::{name} — {signature}")
 }
 
-/// The type that a field or method is a member of, as this module records
-/// it: `Owner` for a field named `Owner.name`, and for a method whose
-/// definition is `Owner::name — signature` (see [`member_definition`]).
+/// The type that a field, method or nested class is a member of, as this
+/// module records it: `Owner` for a field named `Owner.name`, and for a
+/// method or class whose definition is `Owner::name — signature` (see
+/// [`member_definition`]), such as a class that a class body defines.
 pub fn member_owner<'a>(name: &'a str, entity_type: &str, definition: &'a str) -> Option<&'a str> {
     match entity_type {
         "Field" => name.rsplit_once('.').map(|(owner, _)| owner),
-        "Method" => definition
+        "Method" | "Struct" => definition
             .split_once(" — ")?
             .0
             .strip_suffix(name)?
@@ -2949,6 +2950,9 @@ class Empty():
         let code = r#"class User:
     role = "admin"
 
+    class Error(Exception):
+        pass
+
     def __init__(self, name):
         self.name = name
 
@@ -2978,6 +2982,7 @@ def rename(user):
                 ("User", "Struct", None),
                 ("User.name", "Field", Some("User")),
                 ("User.role", "Field", Some("User")),
+                ("Error", "Struct", Some("User")),
                 ("__init__", "Method", Some("User")),
                 ("rename", "Method", Some("User")),
                 ("check", "Method", Some("User")),
