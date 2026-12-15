@@ -296,11 +296,11 @@ fn extract_entity_universal(
                     ("", false)
                 }
             }
-            "export_statement" => {
-                // Check if it exports a function/class declaration
-                // Skip — the child declaration will be caught
-                ("", false)
-            }
+            // A re-export loads its module as an import does: `export *
+            // from './links'`, `export { a } from './a'`. Other export
+            // statements declare what they export, and the declaration is
+            // extracted on its own.
+            "export_statement" if node.child_by_field_name("source").is_some() => ("Import", true),
             _ => ("", false),
         },
         LangStyle::Go => match kind {
@@ -2461,6 +2461,90 @@ export const MAX_USERS = 100;
                 .any(|r| r.target_name == "findById" && r.ref_type == RefType::MethodCall),
             "Should find method call: {:?}",
             refs
+        );
+    }
+
+    /// Check the text, first line and last line of each import that
+    /// `parse_file` records for `code` in the file at `path`.
+    fn assert_imports(code: &str, path: &str, expected: &[(&str, usize, usize)]) {
+        let (entities, _) = parse_file(code, path);
+        let imports: Vec<(&str, usize, usize)> = entities
+            .iter()
+            .filter(|e| e.entity_type == "Import")
+            .map(|e| (e.name.as_str(), e.line_start, e.line_end))
+            .collect();
+        assert_eq!(imports, expected);
+    }
+
+    #[test]
+    fn test_parse_file_typescript_re_exports_are_imports() {
+        let code = r#"import { local } from './local';
+export * from './links';
+export * as http from './http';
+export { alpha, beta as gamma } from './greek';
+export type { Shape } from './types';
+export {
+  delta,
+  epsilon,
+} from "./multi";
+export { local };
+export const MAX = 3;
+export function helper() {}
+export default class Widget {}
+"#;
+        assert_imports(
+            code,
+            "src/index.ts",
+            &[
+                ("import { local } from './local';", 1, 1),
+                ("export * from './links';", 2, 2),
+                ("export * as http from './http';", 3, 3),
+                ("export { alpha, beta as gamma } from './greek';", 4, 4),
+                ("export type { Shape } from './types';", 5, 5),
+                ("export {\n  delta,\n  epsilon,\n} from \"./multi\";", 6, 9),
+            ],
+        );
+
+        // Export statements without a module declare what they export,
+        // and their declarations are extracted as before.
+        let (entities, refs) = parse_file(code, "src/index.ts");
+        for (name, kind) in [
+            ("MAX", "Const"),
+            ("helper", "Function"),
+            ("Widget", "Struct"),
+        ] {
+            assert!(
+                entities
+                    .iter()
+                    .any(|e| e.name == name && e.entity_type == kind),
+                "no {kind} {name}: {entities:?}"
+            );
+        }
+        // The names a re-export lists are still references.
+        for name in ["alpha", "beta", "Shape", "delta", "epsilon", "local"] {
+            assert!(
+                refs.iter()
+                    .any(|r| r.target_name == name && r.ref_type == RefType::UsesType),
+                "no reference to {name}: {refs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_file_javascript_re_exports_are_imports() {
+        let code = "\
+export * from './links';
+export { generateEntrypoints } from './entrypoints';
+export { run };
+export const VERSION = '1';
+";
+        assert_imports(
+            code,
+            "scripts/index.js",
+            &[
+                ("export * from './links';", 1, 1),
+                ("export { generateEntrypoints } from './entrypoints';", 2, 2),
+            ],
         );
     }
 

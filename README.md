@@ -58,7 +58,9 @@ flowchart LR
    not a property named after it. It is resolved in the closest scope that
    has such a definition: the same file, then the files it imports (in
    Python, TypeScript, JavaScript and Rust, including monorepo package
-   names and one level of re-exports), then the whole project, but only if
+   names and one level of re-exports; in TypeScript and JavaScript, a name
+   imported from a barrel is followed through its chain of re-exports),
+   then the whole project, but only if
    the name has at least four characters and is defined exactly once
    there. Within a scope, the likeliest kind wins: `response.json()` names
    a method `json` rather than an attribute `json`. Anything still
@@ -101,6 +103,8 @@ What the resolver handles:
 - Monorepo package imports: `import { TRPCError } from '@trpc/server'`
 - Re-exports one level deep (A imports B, which re-exports from C)
 - TypeScript export specifiers: `export { TRPCError }`
+- JavaScript and TypeScript re-exports: `export * from './links'`, `export { TRPCError } from './error'`
+- Chains of them, renames included: `import { httpLink } from '@trpc/client'` reaches `links/httpLink.ts` through `export * from './links'` in `index.ts` and `export * from './links/httpLink'` in `links.ts`, and `AnyTRPCRouter` is the `AnyRouter` that `export { type AnyRouter as AnyTRPCRouter } from '...'` passes on
 
 ## Quickstart
 
