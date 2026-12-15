@@ -1814,7 +1814,11 @@ def check_password(user: User, password: str) -> bool:
         // Rename `make_user` and give `User` a new field.
         let models = MODELS_PY
             .replace("make_user", "create_user")
-            .replace("password_hash: str)", "password_hash: str, admin: bool)");
+            .replace("password_hash: str)", "password_hash: str, admin: bool)")
+            .replace(
+                "self.password_hash = password_hash\n",
+                "self.password_hash = password_hash\n        self.admin = admin\n",
+            );
         write_files(dir.path(), &[("app/models.py", &models)]);
         reindex_file(&mut kg, dir.path(), "app/models.py", &models);
 
