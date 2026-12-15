@@ -333,15 +333,17 @@ impl Project {
         let mut imported_files = HashSet::new();
         for imp in imports {
             // "from models import User" -> "models", "./models" stays as is,
-            // "use crate::model::Node" -> "model"
-            let module_name = extract_module_from_import(imp);
-            // Monorepo package names: @trpc/server -> packages/server/src/index.ts
-            if let Some(package_file) = self.packages.get(&module_name) {
-                imported_files.insert(package_file.clone());
-            }
-            if let Some(resolved) = resolve_import(&module_name, file, &self.files) {
-                imported_files.extend(imported_submodules(imp, &resolved, &self.files));
-                imported_files.insert(resolved);
+            // "use crate::model::Node" -> "model", and each module of
+            // "import a.b as c, d": "a.b" and "d"
+            for module_name in imported_modules(imp, file) {
+                // Monorepo package names: @trpc/server -> packages/server/src/index.ts
+                if let Some(package_file) = self.packages.get(&module_name) {
+                    imported_files.insert(package_file.clone());
+                }
+                if let Some(resolved) = resolve_import(&module_name, file, &self.files) {
+                    imported_files.extend(imported_submodules(imp, &resolved, &self.files));
+                    imported_files.insert(resolved);
+                }
             }
         }
         imported_files
@@ -852,12 +854,40 @@ fn resolve_package_entry(
         .find(|candidate| all_files.contains(candidate))
 }
 
+/// The modules that an import statement in `file` loads, as written. A
+/// Python `import` can load several, each with an alias that is not part
+/// of the module's name: `import a.b as c, d` loads `a.b` and `d`. Other
+/// statements load the one module that [`extract_module_from_import`]
+/// finds.
+fn imported_modules(import_text: &str, file: &str) -> Vec<String> {
+    let modules = match import_text.strip_prefix("import") {
+        Some(modules) if file.ends_with(".py") => modules,
+        _ => return vec![extract_module_from_import(import_text)],
+    };
+    // A backslash at the end of a line continues the statement.
+    modules
+        .replace('\\', " ")
+        .split(',')
+        .map(|module| {
+            // What comes before `as`. Python also takes `a . b` for `a.b`.
+            module
+                .split_whitespace()
+                .take_while(|&word| word != "as")
+                .collect::<String>()
+        })
+        .filter(|module| !module.is_empty())
+        .collect()
+}
+
 /// The module an import statement loads, as written:
 ///
-/// - Python: `from models import User` and `import models` -> `models`
+/// - Python: `from models import User` -> `models`
 /// - JS/TS: `import { User } from './models'` -> `./models`, also when the
 ///   statement spans several lines
 /// - Rust: `use crate::model::Node` -> `model`
+///
+/// A Python `import`, which can load several modules, is read by
+/// [`imported_modules`] instead.
 fn extract_module_from_import(import_text: &str) -> String {
     let text = import_text.lines().next().unwrap_or("").trim();
 
@@ -867,13 +897,8 @@ fn extract_module_from_import(import_text: &str) -> String {
         return module[..idx].trim().to_string();
     }
 
-    // Before `import x`: JS/TS imports start with `import` too.
     if let Some(source) = js_module_source(import_text) {
         return source;
-    }
-
-    if let Some(modules) = text.strip_prefix("import ") {
-        return modules.split(',').next().unwrap_or("").trim().to_string();
     }
 
     // Rust: "use crate::model::Node" → "model"
@@ -1224,7 +1249,6 @@ mod tests {
         let cases = [
             ("from models import User", "models"),
             ("from app.models import (\n    User,\n)", "app.models"),
-            ("import os, sys", "os"),
             ("import { User } from './models';", "./models"),
             (
                 "import {\n  initTRPC,\n  TRPCError,\n} from \"@trpc/server\";",
@@ -1236,6 +1260,48 @@ mod tests {
         ];
         for (import, module) in cases {
             assert_eq!(extract_module_from_import(import), module, "{import}");
+        }
+    }
+
+    #[test]
+    fn test_imported_modules_reads_each_module_of_a_python_import() {
+        let cases: [(&str, &[&str]); 6] = [
+            ("import app.utils", &["app.utils"]),
+            ("import app.utils as u", &["app.utils"]),
+            ("import os, app.utils", &["os", "app.utils"]),
+            (
+                "import torch.nn as nn, torch.nn.functional as F",
+                &["torch.nn", "torch.nn.functional"],
+            ),
+            // A backslash continues the statement on the next line, and a
+            // module path can have spaces around its dots.
+            ("import os, \\\n    app.utils as u", &["os", "app.utils"]),
+            ("import app . utils as u", &["app.utils"]),
+        ];
+        for (import, modules) in cases {
+            assert_eq!(imported_modules(import, "app/main.py"), modules, "{import}");
+        }
+
+        // Other statements load one module, with an alias or not.
+        let cases = [
+            (
+                "from app.utils import slugify as slug, title",
+                "app/main.py",
+                "app.utils",
+            ),
+            (
+                "import * as utils from './utils';",
+                "src/main.ts",
+                "./utils",
+            ),
+            (
+                "import { slugify as slug } from './utils';",
+                "src/main.ts",
+                "./utils",
+            ),
+        ];
+        for (import, file, module) in cases {
+            assert_eq!(imported_modules(import, file), [module], "{import}");
         }
     }
 
@@ -1728,6 +1794,45 @@ class OwnerController {
         assert!(uses(routes, "slugify", "app/core/utils.py"));
         assert!(!uses(routes, "slugify", "lib/utils.py"));
         assert!(!uses(routes, "slugify", "app/string_utils.py"));
+    }
+
+    #[test]
+    fn test_bootstrap_resolves_aliased_and_comma_separated_python_imports() {
+        let dir = tempdir().unwrap();
+        // Several definitions of each name, so that only the imports can
+        // pick the right one.
+        let slugify = "def slugify(text):\n    return text\n";
+        let user = "class User:\n    pass\n";
+        let (aliased, listed) = ("scripts/aliased.py", "scripts/listed.py");
+        write_files(
+            dir.path(),
+            &[
+                ("app/utils.py", slugify),
+                ("lib/text.py", slugify),
+                // Python takes `logging` from its standard library, also
+                // when it is not the first module of an import.
+                ("app/logging.py", slugify),
+                ("app/models.py", user),
+                ("lib/models.py", user),
+                (aliased, "import app.utils as u\n\nu.slugify('a b')\n"),
+                (
+                    listed,
+                    "import app.models, logging, app.utils as u\n\n\
+                     u.slugify('a b')\napp.models.User()\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            referencing_files(&kg, "slugify", "app/utils.py"),
+            [aliased, listed]
+        );
+        assert!(referencing_files(&kg, "slugify", "lib/text.py").is_empty());
+        assert!(referencing_files(&kg, "slugify", "app/logging.py").is_empty());
+        assert_eq!(referencing_files(&kg, "User", "app/models.py"), [listed]);
+        assert!(referencing_files(&kg, "User", "lib/models.py").is_empty());
     }
 
     #[test]
