@@ -2843,7 +2843,11 @@ def check_password(user: User, password: str) -> bool:
         // Rename `make_user` and give `User` a new field.
         let models = MODELS_PY
             .replace("make_user", "create_user")
-            .replace("password_hash: str)", "password_hash: str, admin: bool)");
+            .replace("password_hash: str)", "password_hash: str, admin: bool)")
+            .replace(
+                "self.password_hash = password_hash\n",
+                "self.password_hash = password_hash\n        self.admin = admin\n",
+            );
         write_files(dir.path(), &[("app/models.py", &models)]);
         reindex_file(&mut kg, dir.path(), "app/models.py", &models);
 
@@ -2879,6 +2883,62 @@ def check_password(user: User, password: str) -> bool:
             without_ids(&kg),
             without_ids(&indexed_from_scratch(dir.path()))
         );
+    }
+
+    #[test]
+    fn test_bootstrap_links_python_keywords_to_attributes_not_parameters() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "app/compiler.py",
+                    "\
+class Compiler:
+    def __init__(self, verbose: bool = False):
+        self.verbose = verbose
+        self.output_dir = None
+
+    def link(self, objects: list, target_lang: str = \"c\") -> None:
+        pass
+",
+                ),
+                (
+                    "app/build_ext.py",
+                    "\
+from app.compiler import Compiler
+
+
+def run(objects: list) -> None:
+    compiler = Compiler(verbose=True)
+    compiler.output_dir = \"out\"
+    compiler.link(objects, target_lang=\"c++\")
+",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // `target_lang` is a parameter of `link`, not a field of
+        // `Compiler`: the keyword argument writes nothing.
+        assert!(node_in(&kg, "Compiler.target_lang", "app/compiler.py").is_none());
+        let build_ext = node_in(&kg, "app/build_ext.py", "app/build_ext.py").unwrap();
+        let mut written: Vec<&str> = kg
+            .edges
+            .iter()
+            .filter(|edge| edge.from == build_ext && edge.relation_type == "writes")
+            .map(|edge| kg.get_node(edge.to).unwrap().name.as_str())
+            .collect();
+        written.sort();
+        assert_eq!(written, ["Compiler.output_dir", "Compiler.verbose"]);
+        // The attributes that `__init__` sets are fields, typed or not.
+        for field in ["Compiler.verbose", "Compiler.output_dir"] {
+            assert_eq!(
+                referencing_files(&kg, field, "app/compiler.py"),
+                ["app/build_ext.py", "app/compiler.py"]
+            );
+        }
     }
 
     const LIB_INDEX_TS: &str = "\
