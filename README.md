@@ -62,7 +62,10 @@ flowchart LR
    the name has at least four characters and is defined exactly once
    there. Within a scope, the likeliest kind wins: `response.json()` names
    a method `json` rather than an attribute `json`. Anything still
-   ambiguous stays unlinked rather than guessed. Indexing tRPC (940 files)
+   ambiguous stays unlinked rather than guessed. An import that several
+   files could satisfy, such as two `utils.py`, goes to the one nearest
+   the importing file, and files are read in name order, so indexing the
+   same commit twice gives the same graph. Indexing tRPC (940 files)
    takes about half a second on an Apple M6.
 2. **Rules.** `init` also writes `.claude/rules/`: a project map and the
    recorded decisions, which load in every session, and a rule for each
@@ -202,10 +205,14 @@ and the accuracy benchmark.
   Java or C# static calls such as `Widget.create()` do not count as uses
   of `Edge` or `Widget`. If the project defines a name more than once and
   none of the definitions is in scope, no edge is created, even if only
-  one of them is of a kind the reference can name. Java, C# and Go
-  imports are not followed, so in those languages only the same file is
-  in scope: in C#, a property `public Basket Basket { get; set; }` leaves
-  the uses of the class `Basket` in other files unlinked.
+  one of them is of a kind the reference can name. If several are in
+  scope, the reference links only to one of the likeliest kind, the first
+  in path order. Java, C# and Go imports are not followed, so in those
+  languages only the same file is in scope: in C#, a property
+  `public Basket Basket { get; set; }` leaves the uses of the class
+  `Basket` in other files unlinked. Rust paths into another crate of a
+  workspace, such as `use ignore::gitignore::Gitignore`, are not followed
+  either.
 - **Project-wide matches can be wrong.** The last resolution step links
   any use of a name with a single definition in the project, of a kind
   the use can name, even where the code means a library member of the

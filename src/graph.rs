@@ -196,20 +196,22 @@ impl KnowledgeGraph {
         }
 
         // 3. Substring match: only if the search term is long enough (>=6 chars)
-        //    and the match is significant (not just matching "C" inside "Claude")
+        //    and the match is significant (not just matching "C" inside "Claude").
+        //    The oldest match wins, as above: the first one in `nodes`, a hash
+        //    map, would change from one process to the next.
         if norm.len() >= 6 {
-            for node in self.nodes.values() {
-                let node_norm = node.normalized_name();
-                // Search term contained in node name (e.g., "cell division" in "Cell Division Process")
-                if node_norm.contains(&norm) {
-                    return Some(node);
-                }
-                // Node name contained in search term, only if node name is >=6 chars
-                // (avoids "C" matching "Claude Code")
-                if node_norm.len() >= 6 && norm.contains(&node_norm) {
-                    return Some(node);
-                }
-            }
+            return self
+                .nodes
+                .values()
+                .filter(|node| {
+                    let node_norm = node.normalized_name();
+                    // Search term contained in node name (e.g., "cell division" in "Cell Division Process")
+                    node_norm.contains(&norm)
+                        // Node name contained in search term, only if node name is >=6 chars
+                        // (avoids "C" matching "Claude Code")
+                        || (node_norm.len() >= 6 && norm.contains(&node_norm))
+                })
+                .min_by_key(|node| node.id);
         }
 
         None
@@ -437,15 +439,16 @@ impl KnowledgeGraph {
 
         for reference in references {
             // Exact lookup first, then a field such as `User.password_hash`
-            // referenced by its short name.
+            // referenced by its short name: the oldest such field.
             let target = self
                 .lookup(&reference.target_name)
                 .map(|n| n.id)
                 .or_else(|| {
                     let suffix = format!(".{}", reference.target_name);
                     self.all_nodes()
-                        .find(|n| n.name.ends_with(&suffix))
+                        .filter(|n| n.name.ends_with(&suffix))
                         .map(|n| n.id)
+                        .min()
                 });
             if let Some(target_id) = target
                 && file_node_id != 0
@@ -1311,6 +1314,26 @@ mod tests {
     }
 
     #[test]
+    fn test_lookup_substring_prefers_the_oldest_node() {
+        // Many graphs: each one iterates over its nodes in another order.
+        for _ in 0..32 {
+            let mut kg = KnowledgeGraph::new();
+            let [oldest, _] = ["Cell Division Process", "Cell Division Rate"].map(|name| {
+                kg.add_node(Node::new(
+                    0,
+                    name.into(),
+                    "concept".into(),
+                    "test".into(),
+                    0.9,
+                    Source::Memory,
+                ))
+                .unwrap()
+            });
+            assert_eq!(kg.lookup("cell division").unwrap().id, oldest);
+        }
+    }
+
+    #[test]
     fn test_neighbors() {
         let kg = sample_graph();
         let marco = kg.lookup("Marco Bianchi").unwrap();
@@ -1671,6 +1694,30 @@ fn relevance(node: &Node) {
                 ("src/graph.rs".into(), crate::treesitter::RefType::UsesType),
             ]
         );
+    }
+
+    #[test]
+    fn test_reindex_with_references_links_a_field_name_to_the_oldest_field() {
+        // Many graphs: each one iterates over its nodes in another order.
+        for _ in 0..32 {
+            let mut kg = KnowledgeGraph::new();
+            kg.reindex_file_with_references(
+                "src/model.rs",
+                "pub struct Node { pub id: u64, pub confidence: f32 }\n\
+                 pub struct Edge { pub id: u64, pub confidence: f32 }",
+            );
+            kg.reindex_file_with_references(
+                "src/graph.rs",
+                "fn read(x: Unknown) { let a = x.id; let b = x.confidence; }",
+            );
+            // `id` is found by its suffix, `confidence` as a substring.
+            for field in ["id", "confidence"] {
+                let references =
+                    |owner: &str| kg.references_to(node_id(&kg, &format!("{owner}.{field}")));
+                assert_eq!(references("Node").len(), 1, "{field}");
+                assert!(references("Edge").is_empty(), "{field}");
+            }
+        }
     }
 
     #[test]
