@@ -18,6 +18,7 @@ pub mod quick_index;
 pub mod reconcile;
 pub mod relevant;
 pub mod resolver;
+mod rust_paths;
 pub mod storage;
 pub mod sync_rules;
 pub mod tick;

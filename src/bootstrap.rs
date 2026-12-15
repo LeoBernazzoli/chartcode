@@ -3,6 +3,7 @@ use crate::claude_parser;
 use crate::config::Config;
 use crate::graph::KnowledgeGraph;
 use crate::model::{Node, NodeId, Source};
+use crate::rust_paths;
 use crate::tier::ImportanceTier;
 use crate::treesitter;
 use std::cmp::Reverse;
@@ -332,8 +333,14 @@ impl Project {
     fn resolve_imports(&self, file: &str, imports: &[String]) -> HashSet<String> {
         let mut imported_files = HashSet::new();
         for imp in imports {
-            // "from models import User" -> "models", "./models" stays as is,
-            // "use crate::model::Node" -> "model"
+            if file.ends_with(".rs")
+                && let Some(paths) = rust_paths::use_paths(imp)
+            {
+                let resolved = paths.iter().filter_map(|path| self.resolve_use(path, file));
+                imported_files.extend(resolved);
+                continue;
+            }
+            // "from models import User" -> "models", "./models" stays as is
             let module_name = extract_module_from_import(imp);
             // Monorepo package names: @trpc/server -> packages/server/src/index.ts
             if let Some(package_file) = self.packages.get(&module_name) {
@@ -345,6 +352,19 @@ impl Project {
             }
         }
         imported_files
+    }
+
+    /// The file that the path of a Rust `use` in `file` loads: the module
+    /// named by its first name after `crate`, `self` and `super`, looked
+    /// for as a bare module is.
+    fn resolve_use(&self, path: &[String], file: &str) -> Option<String> {
+        if path.len() < 2 {
+            return None;
+        }
+        let module = path
+            .iter()
+            .find(|name| !matches!(name.as_str(), "crate" | "self" | "super"))?;
+        resolve_import(module, file, &self.files)
     }
 
     /// Add the reference edges of a parsed file, from its file node: to the
@@ -820,7 +840,8 @@ fn resolve_package_entry(
 /// - Python: `from models import User` and `import models` -> `models`
 /// - JS/TS: `import { User } from './models'` -> `./models`, also when the
 ///   statement spans several lines
-/// - Rust: `use crate::model::Node` -> `model`
+///
+/// Rust `use` declarations are read by [`rust_paths::use_paths`] instead.
 fn extract_module_from_import(import_text: &str) -> String {
     let text = import_text.lines().next().unwrap_or("").trim();
 
@@ -837,25 +858,6 @@ fn extract_module_from_import(import_text: &str) -> String {
 
     if let Some(modules) = text.strip_prefix("import ") {
         return modules.split(',').next().unwrap_or("").trim().to_string();
-    }
-
-    // Rust: "use crate::model::Node" → "model"
-    if text.starts_with("use ") {
-        let parts: Vec<&str> = text
-            .strip_prefix("use ")
-            .unwrap_or("")
-            .trim_end_matches(';')
-            .split("::")
-            .collect();
-        if parts.len() >= 2 {
-            // Skip "crate", "self", "super"
-            for part in &parts {
-                let p = part.trim();
-                if p != "crate" && p != "self" && p != "super" && !p.is_empty() {
-                    return p.to_string();
-                }
-            }
-        }
     }
 
     text.to_string()
@@ -1195,7 +1197,6 @@ mod tests {
             ),
             ("import Default from 'module'", "module"),
             ("export { User } from './models'", "./models"),
-            ("use crate::model::Node;", "model"),
         ];
         for (import, module) in cases {
             assert_eq!(extract_module_from_import(import), module, "{import}");
