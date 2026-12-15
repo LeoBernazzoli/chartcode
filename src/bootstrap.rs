@@ -979,10 +979,11 @@ fn resolve_import_to_file(
 /// The path is read with POSIX semantics (see [`relative_import_steps`]):
 /// from `src/sub`, `../utils` is `src/utils` and `../../utils` is `utils`.
 /// It is tried as written, since Node, Deno and Bun load `./legacy.js`
-/// and `./router.ts` as they are; then as a module file with each
-/// extension; then as a directory with an index file. A path that ends at
-/// a directory, such as `..` or the `.` of Python's `from . import x`, is
-/// tried only as a directory.
+/// and `./router.ts` as they are; then as the TypeScript source of a
+/// JavaScript file (see [`typescript_sources`]); then as a module file
+/// with each extension; then as a directory with an index file. A path
+/// that ends at a directory, such as `..` or the `.` of Python's
+/// `from . import x`, is tried only as a directory.
 ///
 /// Unlike a bare module, a relative import is not looked for anywhere else
 /// in the project: it names one place, and a file with the same name
@@ -1014,6 +1015,7 @@ fn resolve_relative_import(
         ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".cs",
     ];
     let module_files = std::iter::once(path.clone())
+        .chain(typescript_sources(&path))
         .chain(extensions.iter().map(|ext| format!("{path}{ext}")))
         .filter(|_| !names_directory);
     let index_files = ["index.ts", "index.js", "index.tsx", "__init__.py", "mod.rs"]
@@ -1028,6 +1030,22 @@ fn resolve_relative_import(
     module_files
         .chain(index_files)
         .find(|candidate| all_files.contains(candidate))
+}
+
+/// The TypeScript files that compile to the JavaScript file at `path`,
+/// in the order TypeScript looks for them: `x.ts` and `x.tsx` for `x.js`,
+/// and `x.tsx` for `x.jsx`, which a `.tsx` file compiles to when its JSX
+/// is kept. An ES module names the file it imports as it will be at run
+/// time, so `import { db } from './db.js'` loads db.ts.
+fn typescript_sources(path: &str) -> Vec<String> {
+    let (stem, sources): (&str, &[&str]) = if let Some(stem) = path.strip_suffix(".js") {
+        (stem, &[".ts", ".tsx"])
+    } else if let Some(stem) = path.strip_suffix(".jsx") {
+        (stem, &[".tsx"])
+    } else {
+        return Vec::new();
+    };
+    sources.iter().map(|ext| format!("{stem}{ext}")).collect()
 }
 
 /// The steps of the path that a relative import names: directory names,
@@ -1316,6 +1334,32 @@ mod tests {
                 // Without an extension, as before.
                 ("./utils", "src/main.ts", Some("src/utils.ts")),
                 ("./missing.ts", "src/main.ts", None),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_resolve_import_to_file_finds_typescript_sources_of_javascript_paths() {
+        let files = file_set(&[
+            "src/App.tsx",
+            "src/Button.tsx",
+            "src/db.ts",
+            "src/lib/index.ts",
+            "src/sub/trpc.ts",
+        ]);
+        assert_resolves(
+            &files,
+            &[
+                // An ES module imports a TypeScript file by the name of the
+                // JavaScript file it compiles to, as in tRPC's examples.
+                ("./db.js", "src/main.ts", Some("src/db.ts")),
+                ("./trpc.js", "src/sub/a.ts", Some("src/sub/trpc.ts")),
+                ("../db.js", "src/sub/a.ts", Some("src/db.ts")),
+                ("./lib/index.js", "src/main.ts", Some("src/lib/index.ts")),
+                ("./App.js", "src/main.tsx", Some("src/App.tsx")),
+                // `.jsx`: a `.tsx` file whose JSX the compiler keeps.
+                ("./Button.jsx", "src/main.tsx", Some("src/Button.tsx")),
+                ("./missing.js", "src/main.ts", None),
             ],
         );
     }
@@ -1801,6 +1845,64 @@ class OwnerController {
             ["pkg/sub/views.py"]
         );
         assert!(referencing_files(&kg, "User", "lib/models.py").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_resolves_imports_that_name_the_javascript_file() {
+        let dir = tempdir().unwrap();
+        // The server imports db.ts, trpc.ts and render.tsx by the names of
+        // the JavaScript files they compile to, as tRPC's examples do. Each
+        // name is defined twice, so that only the import can pick the
+        // right one.
+        let get_user = "export function getUser() {}\n";
+        let router = "export function router() {}\n";
+        let render = "export function render() {}\n";
+        let helper = "export function helper() {}\n";
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/server/index.ts",
+                    "import { getUser } from './db.js';\n\
+                     import { router } from '../trpc.js';\n\
+                     import { render } from '../ui/render.jsx';\n\
+                     \n\
+                     getUser();\nrouter();\nrender();\n",
+                ),
+                ("src/server/db.ts", get_user),
+                ("src/trpc.ts", router),
+                ("src/ui/render.tsx", render),
+                ("lib/db.ts", get_user),
+                ("lib/trpc.ts", router),
+                ("lib/render.tsx", render),
+                // A JavaScript file imported by its own name.
+                (
+                    "scripts/main.js",
+                    "import { helper } from './helper.js';\n\nhelper();\n",
+                ),
+                ("scripts/helper.js", helper),
+                ("lib/helper.js", helper),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        for (name, file, user) in [
+            ("getUser", "src/server/db.ts", "src/server/index.ts"),
+            ("router", "src/trpc.ts", "src/server/index.ts"),
+            ("render", "src/ui/render.tsx", "src/server/index.ts"),
+            ("helper", "scripts/helper.js", "scripts/main.js"),
+        ] {
+            assert_eq!(referencing_files(&kg, name, file), [user], "{file}");
+        }
+        for (name, file) in [
+            ("getUser", "lib/db.ts"),
+            ("router", "lib/trpc.ts"),
+            ("render", "lib/render.tsx"),
+            ("helper", "lib/helper.js"),
+        ] {
+            assert!(referencing_files(&kg, name, file).is_empty(), "{file}");
+        }
     }
 
     const MODELS_PY: &str = "\
