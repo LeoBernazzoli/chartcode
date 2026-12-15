@@ -3,7 +3,7 @@ use crate::claude_parser;
 use crate::config::Config;
 use crate::graph::KnowledgeGraph;
 use crate::model::{Node, NodeId, Source};
-use crate::rust_paths;
+use crate::rust_paths::{self, Crates};
 use crate::tier::ImportanceTier;
 use crate::treesitter;
 use std::cmp::Reverse;
@@ -224,14 +224,16 @@ pub fn bootstrap_code_at(kg: &mut KnowledgeGraph, base_dir: &Path) -> (usize, us
 fn index_code(kg: &mut KnowledgeGraph, base_dir: &Path) -> (usize, usize) {
     let parsed_files = collect_parsed_code_files(base_dir);
     let files: HashSet<String> = parsed_files.iter().map(|file| file.path.clone()).collect();
-    let file_order = parsed_files.iter().map(|file| file.path.as_str());
-    let packages = package_entry_points(base_dir, file_order, &files);
+    let file_order = || parsed_files.iter().map(|file| file.path.as_str());
+    let packages = package_entry_points(base_dir, file_order(), &files);
+    let crates = Crates::read(base_dir, file_order(), &files);
 
     // Pass 1: every definition, so that references can point anywhere.
     let defs = add_definitions(kg, &parsed_files);
     let project = Project {
         files,
         packages,
+        crates,
         defs,
     };
 
@@ -301,13 +303,15 @@ struct Project {
     files: HashSet<String>,
     /// Entry files of the JavaScript/TypeScript packages, by package name.
     packages: HashMap<String, String>,
+    /// The Rust crates of the Cargo packages, which `use` paths walk.
+    crates: Crates,
     defs: Definitions,
 }
 
 impl Project {
     /// The project as the graph records it: its source files, the
-    /// packages they belong to (read from `base_dir`) and its definitions,
-    /// with those of `file` in `file_ids` order.
+    /// packages and crates they belong to (read from `base_dir`) and its
+    /// definitions, with those of `file` in `file_ids` order.
     fn from_graph(kg: &KnowledgeGraph, base_dir: &Path, file: &str, file_ids: &[NodeId]) -> Self {
         // In the order `init` added them, which decides between two
         // packages with the same name, as it does for `init`.
@@ -321,10 +325,12 @@ impl Project {
             })
             .collect();
         let files: HashSet<String> = file_order.iter().map(|path| path.to_string()).collect();
-        let packages = package_entry_points(base_dir, file_order, &files);
+        let packages = package_entry_points(base_dir, file_order.iter().copied(), &files);
+        let crates = Crates::read(base_dir, file_order.iter().copied(), &files);
         Project {
             files,
             packages,
+            crates,
             defs: Definitions::from_graph(kg, file, file_ids),
         }
     }
@@ -355,9 +361,14 @@ impl Project {
     }
 
     /// The file that the path of a Rust `use` in `file` loads: the module
-    /// named by its first name after `crate`, `self` and `super`, looked
-    /// for as a bare module is.
+    /// file it names in its crate or in another crate of the project (see
+    /// [`Crates::resolve`]). Other paths, such as `super::models::User`,
+    /// load the module named by their first name after `crate`, `self` and
+    /// `super`, looked for as a bare module is.
     fn resolve_use(&self, path: &[String], file: &str) -> Option<String> {
+        if let Some(module_file) = self.crates.resolve(path, file, &self.files) {
+            return Some(module_file);
+        }
         if path.len() < 2 {
             return None;
         }
@@ -1773,6 +1784,91 @@ class OwnerController {
             ["pkg/sub/views.py"]
         );
         assert!(referencing_files(&kg, "User", "lib/models.py").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_follows_rust_paths_into_workspace_crates() {
+        let dir = tempdir().unwrap();
+        // `Flag`, `WalkBuilder` and `add` are also defined in another crate,
+        // so that only the `use` paths can pick the right ones.
+        let (main, skip_bom) = ("crates/core/main.rs", "crates/ignore/tests/skip_bom.rs");
+        let (defs, walk, gitignore) = (
+            "crates/core/flags/defs.rs",
+            "crates/ignore/src/walk.rs",
+            "crates/ignore/src/gitignore.rs",
+        );
+        let other = "crates/other/src/lib.rs";
+        let skip_bom_source = "\
+use ignore::gitignore::GitignoreBuilder;
+
+fn skip_bom(mut builder: GitignoreBuilder) {
+    builder.add();
+}
+";
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/*\"]\n\n[package]\nname = \"rg\"\n\n\
+                     [[bin]]\nname = \"rg\"\npath = \"crates/core/main.rs\"\n",
+                ),
+                (
+                    main,
+                    "mod flags;\n\nuse crate::flags::defs::Flag;\nuse ignore::WalkBuilder;\n\n\
+                     fn run(flag: Flag, walk: WalkBuilder) {}\n",
+                ),
+                ("crates/core/flags/mod.rs", "pub mod defs;\n"),
+                (defs, "pub struct Flag;\n"),
+                ("crates/ignore/Cargo.toml", "[package]\nname = \"ignore\"\n"),
+                (
+                    "crates/ignore/src/lib.rs",
+                    "pub mod gitignore;\nmod walk;\n\npub use crate::walk::WalkBuilder;\n",
+                ),
+                (walk, "pub struct WalkBuilder;\n"),
+                (
+                    gitignore,
+                    "pub struct GitignoreBuilder;\n\nimpl GitignoreBuilder {\n    \
+                     pub fn add(&mut self) {}\n    pub fn build(&self) {}\n}\n",
+                ),
+                (skip_bom, skip_bom_source),
+                ("crates/other/Cargo.toml", "[package]\nname = \"other\"\n"),
+                (
+                    other,
+                    "pub struct Flag;\npub struct WalkBuilder;\n\npub fn add() {}\npub fn build() {}\n",
+                ),
+            ],
+        );
+
+        let mut kg = indexed_from_scratch(dir.path());
+        let uses = |kg: &KnowledgeGraph, user: &str, name: &str, file: &str| {
+            referencing_files(kg, name, file).contains(&user.to_string())
+        };
+        // `crate::flags::defs::Flag`: from the crate root, main.rs, through
+        // flags/mod.rs to flags/defs.rs.
+        assert!(uses(&kg, main, "Flag", defs));
+        // `ignore::WalkBuilder`: the library root of `ignore`, then its
+        // `pub use crate::walk::WalkBuilder`.
+        assert!(uses(&kg, main, "WalkBuilder", walk));
+        // `ignore::gitignore::GitignoreBuilder`: the module that defines it.
+        assert!(uses(&kg, skip_bom, "GitignoreBuilder", gitignore));
+        assert!(uses(&kg, skip_bom, "add", gitignore));
+        for name in ["Flag", "WalkBuilder", "add"] {
+            assert!(!uses(&kg, main, name, other) && !uses(&kg, skip_bom, name, other));
+        }
+
+        // The test calls `build` too: indexing the file again resolves the
+        // new reference the same way.
+        let edited =
+            skip_bom_source.replace("builder.add();", "builder.add();\n    builder.build();");
+        write_files(dir.path(), &[(skip_bom, &edited)]);
+        reindex_file(&mut kg, dir.path(), skip_bom, &edited);
+        assert!(uses(&kg, skip_bom, "build", gitignore));
+        assert!(!uses(&kg, skip_bom, "build", other));
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
+        );
     }
 
     const MODELS_PY: &str = "\
