@@ -61,9 +61,11 @@ flowchart LR
    names and one level of re-exports), then the whole project, but only if
    the name has at least four characters and is defined exactly once
    there. Within a scope, the likeliest kind wins: `response.json()` names
-   a method `json` rather than an attribute `json`. In Python, a reference
-   through `self` first names a member of the method's class, or else of
-   one of its base classes, before anything else in scope. Anything still
+   a method `json` rather than an attribute `json`. A reference through
+   the receiver of a method, `self` in Python or `this` in TypeScript,
+   JavaScript, Java and C#, first names a member of the method's class,
+   or else of one of its base classes, before anything else in scope; so
+   does a Java or C# call without a receiver, `decode()`. Anything still
    ambiguous stays unlinked rather than guessed. An import that several
    files could satisfy, such as two `utils.py`, goes to the one nearest
    the importing file, and files are read in name order, so indexing the
@@ -94,7 +96,7 @@ graph and keeps them.
 What the resolver handles:
 
 - Cross-file field access: `user.password_hash` in `auth.py` is a read of `User.password_hash` in `models.py`
-- Python members through `self`: in a method of `TextChunker`, `self._buffer` reads `TextChunker._buffer`, even when another class of the module sets a `_buffer` first, and `self.save()` calls the `save` of a base class
+- Members through `self` and `this`: in a method of `TextChunker`, `self._buffer` in Python, or `this.buffer` in TypeScript, JavaScript, Java and C#, reads the buffer of `TextChunker`, even when another class of the file has a buffer first, and `self.save()` calls the `save` of a base class. In Java and C#, `decode()` calls the `decode` of the class too, as `this.decode()` would
 - Keyword-argument writes: `User(password_hash=...)`
 - Kinds of definition: Spring's `view().name(...)` is not a call of a field `name`, and in `public Basket Basket { get; set; }` the type `Basket` is not the property
 - Named and wildcard imports: `from models import User`, `from ._exceptions import *`
@@ -244,15 +246,21 @@ and the accuracy benchmark.
   use, is not indexed, and parameters are not fields:
   `Client(timeout=5)` writes `Client.timeout` only if the class has that
   attribute.
-- **`self` sees the base classes that its module shows.** A reference
-  through `self` (or `cls` in a class method) looks for the member in the
-  method's class, then in the bases its `class` statement names, and
-  further up only through bases that the same module defines. A member
-  that the base of an imported base class defines, or one first set
-  outside `__init__`, is looked up by name as above, so the first
-  definition in scope wins, which can be another class's. Other
-  receivers, such as `this` in TypeScript, Java and C#, are always looked
-  up by name.
+- **`self` and `this` see the base classes that their file shows.** A
+  reference through `self` (or `cls` in a class method) in Python, or
+  through `this` in TypeScript, JavaScript, Java and C#, looks for the
+  member in the method's class, then in the bases its declaration names
+  (`extends`, `implements`, a C# base list), and further up only through
+  bases that the same file defines. A member that the base of an imported
+  base class defines, one first set outside `__init__` in Python, and a
+  member that is not indexed, such as a TypeScript parameter property
+  (`constructor(private client: Client)`) or a JavaScript field that only
+  the constructor sets, are looked up by name as above, so the first
+  definition in scope wins, which can be another class's. So are
+  `super.save()`, and `this` in an anonymous Java class, whose methods are
+  recorded as members of the class around it. Other receivers, such as
+  `self` in Rust and the receiver of a Go method, are always looked up by
+  name.
 - **Edits during a session.** After an edit, the PostToolUse hook indexes
   the edited file again, but does not resolve the references of other
   files again. If an edit adds a definition, or changes which definition a
