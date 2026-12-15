@@ -94,6 +94,7 @@ What the resolver handles:
 - Cross-file field access: `user.password_hash` in `auth.py` is a read of `User.password_hash` in `models.py`
 - Keyword-argument writes: `User(password_hash=...)`
 - Kinds of definition: Spring's `view().name(...)` is not a call of a field `name`, and in `public Basket Basket { get; set; }` the type `Basket` is not the property
+- Module imports, also with aliases or several modules at once: `import torch.nn.functional as F`, `import os, app.utils`
 - Named and wildcard imports: `from models import User`, `from ._exceptions import *`
 - Submodules imported from a package, only from its directory: `from app import views` loads `app/views.py`, and so does `from . import views` in `app/`, also without an `__init__.py`
 - Relative imports, also from parent directories: `from ..models import User`, `import { helper } from '../utils'`
