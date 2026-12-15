@@ -1592,20 +1592,6 @@ fn extract_references(
                 });
             }
         }
-        // Python/TS keyword arguments: password_hash=value → WritesField
-        "keyword_argument" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(&name_node, source).to_string();
-                if name.len() >= 3 {
-                    refs.push(CodeReference {
-                        source_file: file.into(),
-                        source_line: node.start_position().row + 1,
-                        target_name: name,
-                        ref_type: RefType::WritesField,
-                    });
-                }
-            }
-        }
         _ => {}
     }
 
