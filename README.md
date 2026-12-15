@@ -60,7 +60,10 @@ flowchart LR
    Python, TypeScript, JavaScript and Rust, including monorepo package
    names, the crates of a Cargo workspace and one level of re-exports),
    then the whole project, but only if the name has at least four
-   characters and is defined exactly once there. Within a scope, the
+   characters and is defined exactly once there. A Python name that a
+   file imports by name, as `from m import X as Y` imports `Y`, goes to
+   the `X` of `m`, or of the module that `m` imports it from, ahead of the
+   file's other imports. Within a scope, the
    likeliest kind wins: `response.json()` names a method `json` rather than
    an attribute `json`. Anything still ambiguous stays unlinked rather than
    guessed. An import that several files could satisfy, such as two

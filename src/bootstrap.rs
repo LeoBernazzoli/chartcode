@@ -642,14 +642,21 @@ impl Project {
                     .map(|&(_, module)| module),
                 _ => None,
             };
+            // A name on its own, which an import can bind. Python records
+            // one as a call, `f()`, or as a type use: an imported name or a
+            // base class. The other kinds are an attribute, `obj.f()` or
+            // `obj.x`, or a keyword argument.
+            let unqualified = matches!(
+                reference.ref_type,
+                treesitter::RefType::Calls | treesitter::RefType::UsesType
+            );
             let target = imported_from
                 .and_then(|module| {
                     let re_exports = scope.re_exports.get(module);
                     resolve_in_module(name, kinds, module, re_exports, &self.defs)
                 })
                 .or_else(|| {
-                    let (imports, transitive) = (scope.imports, scope.transitive);
-                    resolve_reference(name, kinds, file, imports, transitive, &reach, &self.defs)
+                    resolve_reference(name, kinds, file, unqualified, scope, &reach, &self.defs)
                 });
             if let Some(target_idx) = target {
                 let relation = reference.ref_type.relation_type();
@@ -728,8 +735,9 @@ impl RustScope {
 }
 
 /// Where a Python file gets the names that it imports by name from other
-/// project modules. A name that another file imports from it is looked up
-/// there after the file's own definitions (see [`resolve_in_module`]).
+/// project modules. A name on its own in the file is looked up there after
+/// the file's own definitions (see [`resolve_reference`]), and so is a name
+/// that another file imports from it (see [`resolve_in_module`]).
 #[derive(Default)]
 struct ReExports {
     /// The names that `from x import a as name` binds, each with the file
@@ -1059,8 +1067,12 @@ fn add_reference_edge(kg: &mut KnowledgeGraph, from: u64, to: u64, relation: &st
 /// outwards (inspired by GitNexus):
 ///
 /// 1. the referencing file itself;
-/// 2. files it imports, then files those re-export from (one hop);
-/// 3. the whole project, only if the name has 4+ characters and exactly
+/// 2. if the reference is `unqualified`, a name on its own, and the file
+///    imports it by name, as `from M import X` or `from M import X as
+///    name` do in Python: `X` in `M`, or in the module that `M` imports it
+///    from (see [`resolve_in_module`]);
+/// 3. files it imports, then files those re-export from (one hop);
+/// 4. the whole project, only if the name has 4+ characters and exactly
 ///    one definition there, of whatever kind.
 ///
 /// Only definitions of one of `kinds`, the kinds the reference can name
@@ -1076,12 +1088,18 @@ fn resolve_reference(
     target_name: &str,
     kinds: &[&str],
     file: &str,
-    imports: Option<&HashSet<String>>,
-    transitive_imports: Option<&HashSet<String>>,
+    unqualified: bool,
+    scope: &FileScope,
     reach: &dyn Fn(usize) -> Reach,
     defs: &Definitions,
 ) -> Option<usize> {
-    let candidates = defs.by_lookup.get(target_name)?;
+    // Possibly none: an alias, `Y` in `from m import X as Y`, has no
+    // definition of its own.
+    let candidates = defs
+        .by_lookup
+        .get(target_name)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let defined_in = |files: Option<&HashSet<String>>| {
         let files = files?;
         let in_files = |idx: usize| files.contains(&defs.entities[idx].file);
@@ -1094,15 +1112,20 @@ fn resolve_reference(
             })
         })
     };
+    let imported_by_name = || {
+        let (module, name) = scope.re_exports.get(file)?.names.get(target_name)?;
+        resolve_in_module(name, kinds, module, scope.re_exports.get(module), defs)
+    };
     let first = |(first, _only)| Some(first);
     let closest = defs
         .find(candidates, kinds, |idx| defs.entities[idx].file == file)
         .map(first)
+        .or_else(|| unqualified.then(imported_by_name).flatten().map(Some))
         .or_else(|| {
-            let (first, only) = defined_in(imports)?;
+            let (first, only) = defined_in(scope.imports)?;
             Some((only || !file.ends_with(".rs")).then_some(first))
         })
-        .or_else(|| defined_in(transitive_imports).map(first));
+        .or_else(|| defined_in(scope.transitive).map(first));
     match closest {
         Some(found) => found,
         None if target_name.len() >= 4 => defs
@@ -2331,6 +2354,80 @@ mod tests {
         // A module that imports nothing has only its own definitions.
         assert_eq!(find("parse", None), Some(("parse", package)));
         assert_eq!(find("Version", None), None);
+    }
+
+    #[test]
+    fn test_resolve_reference_looks_first_where_a_python_name_is_imported_from() {
+        // As in setuptools' `dist.py`: it imports `SpecifierSet` from the
+        // vendored packaging, and `_static`, which comes first in path
+        // order and defines its own.
+        let (dist, own, vendored) = (
+            "setuptools/dist.py",
+            "setuptools/_static.py",
+            "setuptools/_vendor/packaging/specifiers.py",
+        );
+        let compat = "setuptools/compat.py";
+        let defs = definitions(&[
+            ("SpecifierSet", "Struct", own),
+            ("InvalidSpecifier", "Struct", own),
+            ("Specifier", "Struct", own),
+            ("SpecifierSet", "Struct", vendored),
+            ("InvalidSpecifier", "Struct", vendored),
+            ("SpecifierSet", "Struct", compat),
+        ]);
+        let imports = file_set(&[own, vendored]);
+        // from packaging.specifiers import (
+        //     InvalidSpecifier as Invalid, Specifier, SpecifierSet,
+        // )
+        let imported = imported_names(&[
+            ("Invalid", (vendored, "InvalidSpecifier")),
+            ("Specifier", (vendored, "Specifier")),
+            ("SpecifierSet", (vendored, "SpecifierSet")),
+        ]);
+        let re_exports = HashMap::from([
+            (dist.to_string(), imported),
+            (
+                compat.to_string(),
+                imported_names(&[("SpecifierSet", (vendored, "SpecifierSet"))]),
+            ),
+        ]);
+        let scope = FileScope {
+            imports: Some(&imports),
+            transitive: None,
+            re_exports: &re_exports,
+        };
+        let kinds = treesitter::RefType::Calls.target_kinds(treesitter::LangStyle::Python);
+        let resolve = |name: &str, file: &str, unqualified: bool| {
+            let reach = |_| Reach::Yes;
+            let found = resolve_reference(name, kinds, file, unqualified, &scope, &reach, &defs);
+            name_and_file(&defs, found)
+        };
+
+        assert_eq!(
+            resolve("SpecifierSet", dist, true),
+            Some(("SpecifierSet", vendored))
+        );
+        assert_eq!(
+            resolve("Invalid", dist, true),
+            Some(("InvalidSpecifier", vendored))
+        );
+        // The file's own definition still comes first.
+        assert_eq!(
+            resolve("SpecifierSet", compat, true),
+            Some(("SpecifierSet", compat))
+        );
+        // An import binds no attribute, such as `static.SpecifierSet`.
+        assert_eq!(
+            resolve("SpecifierSet", dist, false),
+            Some(("SpecifierSet", own))
+        );
+        // Names that are not imported by name, or that the module does not
+        // define, keep the order of the imported files.
+        assert_eq!(
+            resolve("InvalidSpecifier", dist, true),
+            Some(("InvalidSpecifier", own))
+        );
+        assert_eq!(resolve("Specifier", dist, true), Some(("Specifier", own)));
     }
 
     #[test]
@@ -3885,6 +3982,61 @@ def fetch(response: Response):
         assert!(referencing_files(&kg, "Version", compat).is_empty());
         assert_eq!(referencing_files(&kg, "Style", pygments_style), [syntax]);
         assert_eq!(referencing_files(&kg, "Style", rich_style), [syntax]);
+
+        // Indexing each file again gives the graph that `init` built.
+        let graph = without_ids(&kg);
+        for (file, source) in files {
+            reindex_file(&mut kg, dir.path(), file, source);
+            assert_eq!(without_ids(&kg), graph, "after reindexing {file}");
+        }
+    }
+
+    #[test]
+    fn test_bootstrap_resolves_a_python_name_to_the_module_it_is_imported_from() {
+        let dir = tempdir().unwrap();
+        // As in setuptools' `dist.py`: it imports `SpecifierSet` from the
+        // vendored packaging, and a module, `_static` there, that comes
+        // first in path order and defines its own.
+        let specifier_set = "class SpecifierSet:\n    pass\n";
+        let (dist, own, vendored) = (
+            "setuptools/dist.py",
+            "setuptools/static.py",
+            "setuptools/vendored/packaging/specifiers.py",
+        );
+        // `app/compat.py` comes first in path order too, and defines its
+        // own `slugify` and `title`.
+        let (main, compat, text) = ("app/main.py", "app/compat.py", "lib/text.py");
+        let functions =
+            "def slugify(text):\n    return text\n\n\ndef title(text):\n    return text\n";
+        let files = [
+            ("setuptools/__init__.py", ""),
+            (own, specifier_set),
+            (vendored, specifier_set),
+            (
+                dist,
+                "from packaging.specifiers import SpecifierSet\nfrom . import static\n\n\n\
+                 def check(value):\n    return SpecifierSet(value)\n",
+            ),
+            ("lib/__init__.py", "from .text import slugify\n"),
+            (text, functions),
+            (compat, functions),
+            (
+                main,
+                "import compat\nfrom lib import slugify\nfrom lib.text import title as make_title\n\n\n\
+                 def run(text):\n    return slugify(text), make_title(text)\n",
+            ),
+        ];
+        write_files(dir.path(), &files);
+
+        let mut kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(referencing_files(&kg, "SpecifierSet", vendored), [dist]);
+        assert!(referencing_files(&kg, "SpecifierSet", own).is_empty());
+        // Through the package that imports it, and through `as`.
+        assert_eq!(referencing_files(&kg, "slugify", text), [main]);
+        assert_eq!(referencing_files(&kg, "title", text), [main]);
+        assert!(referencing_files(&kg, "slugify", compat).is_empty());
+        assert!(referencing_files(&kg, "title", compat).is_empty());
 
         // Indexing each file again gives the graph that `init` built.
         let graph = without_ids(&kg);
