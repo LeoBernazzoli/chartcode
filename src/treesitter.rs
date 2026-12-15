@@ -803,8 +803,10 @@ fn extract_ref_universal(
         }
     }
 
-    // ── KEYWORD ARGUMENTS (Python: password_hash=value → WritesField) ──
-    if kind == "keyword_argument"
+    // ── KEYWORD ARGUMENTS (Python: User(password_hash=value) → WritesField) ──
+    if matches!(style, LangStyle::Python)
+        && kind == "keyword_argument"
+        && is_python_constructor_keyword(node, source)
         && let Some(name_node) = node.child_by_field_name("name")
     {
         let name = node_text(&name_node, source).to_string();
@@ -1183,6 +1185,39 @@ fn looks_like_python_type_name(name: &str) -> bool {
         .next()
         .map(|c| c.is_uppercase())
         .unwrap_or(false)
+}
+
+/// Whether a Python `keyword_argument` is passed to a call that looks like
+/// it constructs a class: one whose callee, a name or the last part of a
+/// dotted name, starts with an uppercase letter after any leading
+/// underscores, as in `Client(timeout=5)`, `_PackageInfo(name=...)` and
+/// `models.User(email=...)`, or is `cls`, the class in a class method. The
+/// keywords of a constructor name its fields, in a dataclass or a model.
+///
+/// Any other keyword names a parameter, not a field: those of a function or
+/// method call (`client.get(url, headers=...)`, `json.dumps(data, indent=2)`,
+/// `@app.get("/", response_model=Item)`), and those of a class statement
+/// (`class Base(metaclass=ABCMeta)`).
+fn is_python_constructor_keyword(keyword: &tree_sitter::Node, source: &[u8]) -> bool {
+    let function = keyword
+        .parent()
+        .filter(|arguments| arguments.kind() == "argument_list")
+        .and_then(|arguments| arguments.parent())
+        .filter(|call| call.kind() == "call")
+        .and_then(|call| call.child_by_field_name("function"));
+    let Some(function) = function else {
+        return false;
+    };
+    let callee = match function.kind() {
+        "identifier" if node_text(&function, source) == "cls" => return true,
+        "identifier" => function,
+        "attribute" => match function.child_by_field_name("attribute") {
+            Some(attribute) => attribute,
+            None => return false,
+        },
+        _ => return false,
+    };
+    looks_like_python_type_name(node_text(&callee, source).trim_start_matches('_'))
 }
 
 fn is_builtin(name: &str, style: LangStyle) -> bool {
@@ -1636,20 +1671,6 @@ fn extract_references(
                     target_name: name,
                     ref_type: RefType::UsesType,
                 });
-            }
-        }
-        // Python/TS keyword arguments: password_hash=value → WritesField
-        "keyword_argument" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(&name_node, source).to_string();
-                if name.len() >= 3 {
-                    refs.push(CodeReference {
-                        source_file: file.into(),
-                        source_line: node.start_position().row + 1,
-                        target_name: name,
-                        ref_type: RefType::WritesField,
-                    });
-                }
             }
         }
         _ => {}
@@ -2274,6 +2295,65 @@ class ReadTimeout(TimeoutException):
             "Should find class inheritance reference to TimeoutException: {:?}",
             refs
         );
+    }
+
+    #[test]
+    fn test_parse_file_python_constructor_keywords_write_fields() {
+        // A callee named like a class, after any leading underscores,
+        // constructs one, and so does `cls` in a class method. Their
+        // keywords name the fields of the class.
+        let code = r#"
+from app import models
+
+def build():
+    user = User(email="a@b.c", password_hash="")
+    info = _PackageInfo(version="1.0")
+    admin = models.Admin(role="admin")
+    url = URL(scheme="https")
+
+
+class Point:
+    @classmethod
+    def origin(cls):
+        return cls(label="origin")
+"#;
+        let (_, refs) = parse_file(code, "app/build.py");
+        assert_eq!(
+            refs_of(&refs, &[RefType::WritesField]),
+            [
+                ("email", RefType::WritesField),
+                ("password_hash", RefType::WritesField),
+                ("version", RefType::WritesField),
+                ("role", RefType::WritesField),
+                ("scheme", RefType::WritesField),
+                ("label", RefType::WritesField),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_file_python_other_keywords_write_nothing() {
+        // The keywords of function and method calls, decorators and class
+        // statements name parameters, not fields.
+        let code = r#"
+@app.get("/items/", response_model=Item)
+def read_items(client, items, factory, handlers):
+    response = client.get("/users", headers={}, timeout=5)
+    data = json.dumps(items, indent=2)
+    user = make_user(email="a@b.c")
+    ordered = sorted(items, key=len)
+    made = factory()(width=2)
+    handled = handlers[0](event=None)
+    text = _("Hello", domain="app")
+
+
+class Base(metaclass=ABCMeta):
+    def __init__(self, name):
+        super().__init__(name=name)
+"#;
+        let (_, refs) = parse_file(code, "app/views.py");
+        let writes = refs_of(&refs, &[RefType::WritesField]);
+        assert!(writes.is_empty(), "{writes:?}");
     }
 
     /// The fields parsed from the Python `code`: name, definition and
