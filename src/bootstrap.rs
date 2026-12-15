@@ -497,19 +497,18 @@ impl Definitions {
         (defined_once && self.kind_rank(first, kinds).is_some()).then_some(first)
     }
 
-    /// Whether a reference made through `receiver`, from a file that names
-    /// the types `named_types`, may link to definition `idx`, the only one
-    /// of its name in the project, when nothing in scope defines the name.
-    /// A name used on its own may, and so may a member access to a
-    /// definition that is no member, such as the function in `pkg.F`. A
-    /// member access to a field or method may only if the receiver or the
-    /// file names the member's type: `User.find()`, `user.save()` (see
-    /// [`is_named_after`]), or any receiver in a file that defines `User`
-    /// or names it on its own, as a type, in a call or (Python,
-    /// TypeScript) in an import. Otherwise nothing says that the receiver
-    /// is of that type, and the member is as likely one of a library:
-    /// `response.status_code`, `"...".format()`.
-    fn may_link_project_wide(
+    /// Whether definition `idx` fits a reference made through `receiver`
+    /// from a file that names the types `named_types`. A name used on its
+    /// own fits any definition, and a member access fits one that is no
+    /// member, such as the function in `pkg.F`. A member access fits a
+    /// field or method only if the receiver or the file names the member's
+    /// type: `User.find()`, `user.save()` (see [`is_named_after`]), or any
+    /// receiver in a file that defines `User` or names it on its own, as a
+    /// type, in a call or (Python, TypeScript) in an import. Otherwise
+    /// nothing says that the receiver is of that type, and the member is as
+    /// likely one of another class, or of a library: `response.status_code`,
+    /// `"...".format()`.
+    fn fits_receiver(
         &self,
         idx: usize,
         receiver: Option<&treesitter::Receiver>,
@@ -664,10 +663,17 @@ fn add_reference_edge(kg: &mut KnowledgeGraph, from: u64, to: u64, relation: &st
 /// 1. the referencing file itself;
 /// 2. files it imports, then files those re-export from (one hop);
 /// 3. the whole project, only if the name has 4+ characters and exactly
-///    one definition there, of whatever kind. A member access links there
-///    to a field or method only if its receiver or the file names the
-///    member's type (see [`Definitions::may_link_project_wide`]); `named_types`
-///    are the types the file names (see [`types_named_in`]).
+///    one definition there, of whatever kind.
+///
+/// Outside the file, a member access links to a field or method only if
+/// its receiver or the file names the member's type (see
+/// [`Definitions::fits_receiver`]; `named_types` are the types the file
+/// names, see [`types_named_in`]). With one exception: if neither the
+/// imports nor the files they re-export from define such a member, one
+/// that the imports define still links. A file often holds objects of a
+/// class of a module it imports without naming the class, such as those
+/// that the module's functions return; a module that an import only
+/// re-exports from is too remote for that.
 ///
 /// Only definitions of one of `kinds`, the kinds the reference can name
 /// (see [`treesitter::RefType::target_kinds`]), are candidates, in every
@@ -683,30 +689,30 @@ fn resolve_reference(
 ) -> Option<usize> {
     let target_name = reference.target_name.as_str();
     let candidates = defs.by_lookup.get(target_name)?;
-    let defined_in = |files: Option<&HashSet<String>>| {
+    let receiver = reference.receiver.as_ref();
+    let fits = |idx: usize| defs.fits_receiver(idx, receiver, named_types);
+    let defined_in = |files: Option<&HashSet<String>>, accepts: &dyn Fn(usize) -> bool| {
         let files = files?;
         defs.find(candidates, kinds, |idx| {
-            files.contains(&defs.entities[idx].file)
+            files.contains(&defs.entities[idx].file) && accepts(idx)
         })
     };
     defs.find(candidates, kinds, |idx| defs.entities[idx].file == file)
-        .or_else(|| defined_in(imports))
-        .or_else(|| defined_in(transitive_imports))
+        .or_else(|| defined_in(imports, &fits))
+        .or_else(|| defined_in(transitive_imports, &fits))
+        .or_else(|| defined_in(imports, &|_| true))
         .or_else(|| {
             if target_name.len() < 4 {
                 return None;
             }
-            let receiver = reference.receiver.as_ref();
-            defs.unique(candidates, kinds)
-                .filter(|&idx| defs.may_link_project_wide(idx, receiver, named_types))
+            defs.unique(candidates, kinds).filter(|&idx| fits(idx))
         })
 }
 
 /// The types that a parsed file defines or names on its own, as a type, in
 /// a call or (Python, TypeScript) in an import: the types whose members its
-/// member accesses may link to project-wide (see
-/// [`Definitions::may_link_project_wide`]). Not a type named only before a
-/// member, as `Path` in `pathlib.Path`.
+/// member accesses fit (see [`Definitions::fits_receiver`]). Not a type
+/// named only before a member, as `Path` in `pathlib.Path`.
 fn types_named_in(parsed_file: &ParsedCodeFile) -> HashSet<&str> {
     let named = parsed_file.references.iter().filter(|reference| {
         reference.receiver.is_none()
@@ -3398,6 +3404,154 @@ impl Glob {
         assert_eq!(
             without_ids(&kg),
             without_ids(&indexed_from_scratch(dir.path()))
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_member_access_reaches_re_exports_only_on_a_named_type() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "pkg/__init__.py",
+                    "from .applications import FastAPI\nfrom .routing import APIRoute\n",
+                ),
+                ("pkg/applications.py", "class FastAPI:\n    pass\n"),
+                ("pkg/routing.py", ROUTING_PY),
+                (
+                    "tests/test_app.py",
+                    r#"
+from pkg import FastAPI
+
+app = FastAPI()
+
+
+def test_status(client):
+    response = client.get("/")
+    assert response.status_code == 200
+"#,
+                ),
+                (
+                    "tests/test_routes.py",
+                    r#"
+from pkg import APIRoute
+
+
+class CustomRoute(APIRoute):
+    def describe(self):
+        return self.status_code
+"#,
+                ),
+                (
+                    "tests/test_handlers.py",
+                    "import pkg\n\n\ndef handle(api_route):\n    return api_route.status_code\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // All three test files reach pkg/routing.py through the re-exports
+        // of pkg/__init__.py. test_app.py names no `APIRoute`, and nothing
+        // says that `response` is one; test_routes.py names the class, and
+        // test_handlers.py reads the member on a variable named after it.
+        assert_eq!(
+            references_to_entity(&kg, "APIRoute.status_code"),
+            refs(&[
+                ("pkg/routing.py", "writes"),
+                ("tests/test_handlers.py", "reads"),
+                ("tests/test_routes.py", "reads"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_member_access_prefers_a_member_of_a_named_type() {
+        let dir = tempdir().unwrap();
+        let class = |name: &str| {
+            format!(
+                "class {name}:\n    def __init__(self, url, headers):\n        self.url = url\n        self.headers = headers\n"
+            )
+        };
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "httpx/__init__.py",
+                    "from ._config import Proxy\nfrom ._models import Request\n",
+                ),
+                ("httpx/_config.py", &class("Proxy")),
+                ("httpx/_models.py", &class("Request")),
+                (
+                    "tests/test_requests.py",
+                    r#"
+import httpx
+
+
+def test_request(client):
+    request = client.build_request("GET", "/")
+    assert request.headers == {}
+"#,
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // Both classes are re-exported, and `Proxy` comes first, but only
+        // `Request` is a type that the receiver is named after.
+        assert_eq!(
+            references_to_entity(&kg, "Request.headers"),
+            refs(&[
+                ("httpx/_models.py", "writes"),
+                ("tests/test_requests.py", "reads"),
+            ])
+        );
+        assert_eq!(
+            references_to_entity(&kg, "Proxy.headers"),
+            refs(&[("httpx/_config.py", "writes")])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_member_access_links_to_a_member_an_import_defines() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("pkg/__init__.py", "from .builder import make_builder\n"),
+                (
+                    "pkg/builder.py",
+                    r#"
+class Builder:
+    def build(self):
+        return []
+
+
+def make_builder():
+    return Builder()
+"#,
+                ),
+                (
+                    "direct.py",
+                    "from pkg.builder import make_builder\n\n\ndef run():\n    return make_builder().build()\n",
+                ),
+                (
+                    "re_exported.py",
+                    "from pkg import make_builder\n\n\ndef run():\n    return make_builder().build()\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // Neither file names `Builder`. direct.py imports the module that
+        // defines it, and gets its builder from there; re_exported.py
+        // imports a module that only re-exports from it.
+        assert_eq!(
+            references_to_entity(&kg, "build"),
+            refs(&[("direct.py", "calls")])
         );
     }
 
