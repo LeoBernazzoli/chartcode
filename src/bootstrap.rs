@@ -1411,6 +1411,55 @@ class OwnerController {
         }
     }
 
+    #[test]
+    fn test_bootstrap_builds_the_same_graph_every_time() {
+        let dir = tempdir().unwrap();
+        // Imports that several files could satisfy, as in ripgrep and
+        // fastapi, next to files whose names only end with the module's.
+        let temp_dir = "pub struct TempDir;\n";
+        let slugify = "def slugify(text):\n    return text\n";
+        let (walk, routes) = ("crates/ignore/src/walk.rs", "app/api/routes.py");
+        write_files(
+            dir.path(),
+            &[
+                (
+                    walk,
+                    "use crate::tests::TempDir;\n\nfn walk(dir: TempDir) {}\n",
+                ),
+                ("crates/ignore/tests/gitignore_matched_tests.rs", temp_dir),
+                ("crates/matcher/tests/tests.rs", temp_dir),
+                ("tests/tests.rs", temp_dir),
+                (routes, "from utils import slugify\n\nslugify('a b')\n"),
+                ("app/core/utils.py", slugify),
+                ("app/string_utils.py", slugify),
+                ("lib/utils.py", slugify),
+            ],
+        );
+
+        // Each run iterates over new hash sets, so in a different order.
+        let graph = without_ids(&indexed_from_scratch(dir.path()));
+        for _ in 0..8 {
+            assert_eq!(without_ids(&indexed_from_scratch(dir.path())), graph);
+        }
+
+        // `tests` and `utils` name whole files: the closest `tests.rs` and
+        // `utils.py`, never `gitignore_matched_tests.rs` or `string_utils.py`.
+        let kg = indexed_from_scratch(dir.path());
+        let uses = |user: &str, name: &str, file: &str| {
+            referencing_files(&kg, name, file).contains(&user.to_string())
+        };
+        assert!(uses(walk, "TempDir", "crates/matcher/tests/tests.rs"));
+        assert!(!uses(walk, "TempDir", "tests/tests.rs"));
+        assert!(!uses(
+            walk,
+            "TempDir",
+            "crates/ignore/tests/gitignore_matched_tests.rs"
+        ));
+        assert!(uses(routes, "slugify", "app/core/utils.py"));
+        assert!(!uses(routes, "slugify", "lib/utils.py"));
+        assert!(!uses(routes, "slugify", "app/string_utils.py"));
+    }
+
     const MODELS_PY: &str = "\
 class User:
     def __init__(self, email: str, password_hash: str):
