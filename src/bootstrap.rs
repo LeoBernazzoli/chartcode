@@ -636,8 +636,8 @@ fn resolve_reference(
             })
     };
     let member_of = |class: &String| {
-        // Classes are indexed as `Struct`s.
-        let class_file = &defs.entities[in_scope(class, &["Struct"])?].file;
+        // Classes are indexed as `Struct`s, interfaces as `Trait`s.
+        let class_file = &defs.entities[in_scope(class, &["Struct", "Trait", "Enum"])?].file;
         let candidates = defs.by_lookup.get(target_name)?;
         defs.find(candidates, kinds, |candidate| {
             candidate.owner.as_ref() == Some(class) && &candidate.file == class_file
@@ -2446,6 +2446,234 @@ class Model:
         assert_eq!(
             without_ids(&kg),
             without_ids(&indexed_from_scratch(dir.path()))
+        );
+    }
+
+    /// The edges from the node of `path`, the only file of a project whose
+    /// source is `code`, as [`references_from`] gives them.
+    fn references_from_only_file(path: &str, code: &str) -> Vec<(String, String)> {
+        let dir = tempdir().unwrap();
+        write_files(dir.path(), &[(path, code)]);
+        references_from(&indexed_from_scratch(dir.path()), path)
+    }
+
+    #[test]
+    fn test_bootstrap_links_typescript_this_members_to_the_enclosing_class() {
+        // Both classes have a `buffer` and a `decode`. Only the second one
+        // uses them, through `this`.
+        let code = "\
+export class ByteChunker {
+  private buffer: number[] = [];
+
+  decode(content: string): string[] {
+    return [content];
+  }
+}
+
+export class TextChunker {
+  private buffer: string[] = [];
+
+  decode(content: string): string[] {
+    this.buffer.push(content);
+    return this.buffer;
+  }
+
+  flush(): string[] {
+    return this.decode('');
+  }
+}
+";
+        assert_eq!(
+            references_from_only_file("src/decoders.ts", code),
+            named(&[
+                ("calls", "TextChunker.decode"),
+                ("reads", "TextChunker.buffer"),
+                ("uses_type", "ByteChunker"),
+                ("uses_type", "TextChunker"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_links_typescript_this_members_to_base_classes() {
+        let dir = tempdir().unwrap();
+        // `User` gets `save` and `key` from `Model`, in another module.
+        // `Admin`, in the same module as `User`, has its own.
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/base.ts",
+                    "\
+export class Model {
+  key = 0;
+  save(): void {}
+}
+",
+                ),
+                (
+                    "src/users.ts",
+                    "\
+import { Model } from './base';
+
+export class Admin {
+  key = 1;
+  save(): void {}
+}
+
+export class User extends Model {
+  store(): number {
+    this.save();
+    return this.key;
+  }
+}
+",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            references_from(&kg, "src/users.ts"),
+            named(&[
+                ("calls", "Model.save"),
+                ("reads", "Model.key"),
+                ("uses_type", "Admin"),
+                ("uses_type", "Model"),
+                ("uses_type", "User"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_links_javascript_this_members_to_the_enclosing_class() {
+        let code = "\
+export class ByteChunker {
+  constructor() {
+    this.size = 0;
+  }
+
+  decode(content) {
+    return [content];
+  }
+}
+
+export class TextChunker {
+  decode(content) {
+    return [content];
+  }
+
+  flush() {
+    return this.decode('');
+  }
+}
+";
+        assert_eq!(
+            references_from_only_file("src/decoders.js", code),
+            named(&[("calls", "TextChunker.decode")])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_links_java_this_members_to_the_enclosing_class() {
+        let code = "\
+package app;
+
+public class Decoders {
+    static class ByteChunker {
+        private byte[] buffer;
+
+        String[] decode(String content) {
+            return new String[] {content};
+        }
+    }
+
+    static class TextChunker {
+        private StringBuilder buffer;
+
+        String[] decode(String content) {
+            this.buffer.append(content);
+            return new String[] {content};
+        }
+
+        String[] flush() {
+            return this.decode(\"\");
+        }
+    }
+}
+";
+        assert_eq!(
+            references_from_only_file("src/app/Decoders.java", code),
+            named(&[
+                ("calls", "TextChunker.decode"),
+                ("reads", "TextChunker.buffer"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_links_java_this_members_of_an_enum() {
+        // Enums, like interfaces, are not indexed as classes, but their
+        // methods are members all the same.
+        let code = "\
+package app;
+
+class Moon {
+    double mass() {
+        return 0.1;
+    }
+}
+
+enum Planet {
+    EARTH;
+
+    double mass() {
+        return 1.0;
+    }
+
+    double weight() {
+        return this.mass();
+    }
+}
+";
+        assert_eq!(
+            references_from_only_file("src/app/Planet.java", code),
+            named(&[("calls", "Planet.mass")])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_links_csharp_this_members_to_the_enclosing_class() {
+        let code = "\
+namespace App;
+
+class ByteChunker
+{
+    private byte[] buffer;
+
+    public string[] Decode(string content) => new[] { content };
+}
+
+class TextChunker
+{
+    private StringBuilder buffer;
+
+    public string[] Decode(string content)
+    {
+        this.buffer.Append(content);
+        return new[] { content };
+    }
+
+    public string[] Flush() => this.Decode(\"\");
+}
+";
+        assert_eq!(
+            references_from_only_file("src/Decoders.cs", code),
+            named(&[
+                ("calls", "TextChunker.Decode"),
+                ("reads", "TextChunker.buffer"),
+            ])
         );
     }
 
