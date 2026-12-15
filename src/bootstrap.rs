@@ -861,10 +861,14 @@ fn add_reference_edge(kg: &mut KnowledgeGraph, from: u64, to: u64, relation: &st
     let _ = kg.add_edge(edge);
 }
 
-/// The definition a reference in `file` names: the first member that a
-/// class of `lineage` has (see [`Definitions::lineage`]), for a reference
-/// through the receiver of a method, such as `self.x` in Python, and else
-/// whatever is in scope (see [`Definitions::in_scope`]).
+/// The definition a reference in `file` names. A reference through the
+/// receiver of a method, such as `self.x` in Python, names the first
+/// member that a class of `lineage` has (see [`Definitions::lineage`]),
+/// or nothing. A member that none of them has comes from a class outside
+/// the project, such as a library base class, or is set outside the
+/// class, and the definitions of its name in scope belong to other classes
+/// or to modules. Any other reference names whatever is in scope (see
+/// [`Definitions::in_scope`]).
 fn resolve_reference(
     target_name: &str,
     lineage: Option<&[usize]>,
@@ -873,11 +877,12 @@ fn resolve_reference(
     scope: FileScope,
     defs: &Definitions,
 ) -> Option<usize> {
-    lineage
-        .unwrap_or_default()
-        .iter()
-        .find_map(|&class| defs.member(class, target_name, kinds))
-        .or_else(|| defs.in_scope(target_name, kinds, file, scope))
+    match lineage {
+        Some(lineage) => lineage
+            .iter()
+            .find_map(|&class| defs.member(class, target_name, kinds)),
+        None => defs.in_scope(target_name, kinds, file, scope),
+    }
 }
 
 /// Definitions that a Python `from module import *` makes visible in a
@@ -2940,6 +2945,62 @@ class Client:
             .map(|edge| kg.get_node(edge.to).unwrap().definition.as_str())
             .collect();
         assert_eq!(called, ["Client::Error — class Error(Exception):"]);
+    }
+
+    #[test]
+    fn test_bootstrap_leaves_a_member_that_the_python_classes_lack_unlinked() {
+        let dir = tempdir().unwrap();
+        // `Task` derives from a library class, which defines `start`. The
+        // project defines a function `start`, a function `retry` that
+        // tasks.py imports, and a method `cleanup` of another class: none
+        // is what `self` names in `Task`.
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "app/helpers.py",
+                    "\
+def start():
+    pass
+
+
+def retry():
+    pass
+
+
+class Cache:
+    def cleanup(self):
+        pass
+",
+                ),
+                (
+                    "app/tasks.py",
+                    "\
+from threading import Thread
+
+from app.helpers import retry
+
+
+class Task(Thread):
+    def run(self):
+        self.start()
+        self.retry()
+        self.cleanup()
+        self.report()
+
+    def report(self):
+        pass
+",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            references_from(&kg, "app/tasks.py"),
+            named(&[("calls", "Task.report")])
+        );
     }
 
     #[test]
