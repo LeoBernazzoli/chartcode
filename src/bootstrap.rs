@@ -627,7 +627,10 @@ fn wildcard_import_targets(
 ) -> Vec<u64> {
     let first_line = import_text.lines().next().unwrap_or("");
     // Not JS/TS `import * as ns from '...'`: a namespace import, whose uses
-    // are resolved as ordinary references.
+    // are resolved as ordinary references. Nor `export * from '...'`: the
+    // re-export names none of the definitions it passes on, unlike a
+    // Python package's `__all__`, and the files that import it reach them
+    // one hop away.
     if !(first_line.starts_with("from ") && first_line.contains("import *")) {
         return Vec::new();
     }
