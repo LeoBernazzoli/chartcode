@@ -159,6 +159,9 @@ struct IndexedEntity {
     name: String,
     node_type: String,
     file: String,
+    /// The type the definition is a member of, if it is a member of one
+    /// (see [`treesitter::member_owner`]).
+    owner: Option<String>,
 }
 
 fn entity_lookup_keys(name: &str) -> Vec<String> {
@@ -382,13 +385,15 @@ impl Project {
                 add_reference_edge(kg, file_node_id, target_id, "uses_type", file);
             }
         }
+        let named_types = types_named_in(parsed_file);
         for reference in &parsed_file.references {
             let target = resolve_reference(
-                &reference.target_name,
+                reference,
                 reference.ref_type.target_kinds(language),
                 file,
                 imports,
                 transitive,
+                &named_types,
                 &self.defs,
             );
             if let Some(target_idx) = target {
@@ -428,14 +433,14 @@ impl Definitions {
 
         let mut defs = Definitions::default();
         for (node, path) in others.into_iter().chain(in_file.map(|node| (node, file))) {
-            defs.add(node.id, &node.name, &node.node_type, path);
+            defs.add(node.id, &node.name, &node.node_type, &node.definition, path);
         }
         defs
     }
 
     /// Index a definition under its full and short name. Imports and file
     /// nodes are not candidates for reference resolution.
-    fn add(&mut self, id: NodeId, name: &str, node_type: &str, file: &str) {
+    fn add(&mut self, id: NodeId, name: &str, node_type: &str, definition: &str, file: &str) {
         if node_type == "Import" || node_type == "File" {
             return;
         }
@@ -445,6 +450,7 @@ impl Definitions {
             name: name.to_string(),
             node_type: node_type.to_string(),
             file: file.to_string(),
+            owner: treesitter::member_owner(name, node_type, definition).map(str::to_string),
         });
         self.by_file
             .entry(file.to_string())
@@ -491,6 +497,37 @@ impl Definitions {
         let defined_once = candidates.iter().all(|&idx| self.entities[idx].id == id);
         (defined_once && self.kind_rank(first, kinds).is_some()).then_some(first)
     }
+
+    /// Whether a reference made through `receiver`, from a file that names
+    /// the types `named_types`, may link to definition `idx`, the only one
+    /// of its name in the project, when nothing in scope defines the name.
+    /// A name used on its own may, and so may a member access to a
+    /// definition that is no member, such as the function in `pkg.F`. A
+    /// member access to a field or method may only if the receiver or the
+    /// file names the member's type: `User.find()`, or `user.save()` in a
+    /// file that defines `User` or names it on its own, as a type, in a
+    /// call or (Python, TypeScript) in an import. Otherwise nothing says
+    /// that the receiver is of that type, and the member is as likely one
+    /// of a library: `response.status_code`, `"...".format()`.
+    fn may_link_project_wide(
+        &self,
+        idx: usize,
+        receiver: Option<&treesitter::Receiver>,
+        named_types: &HashSet<&str>,
+    ) -> bool {
+        let entity = &self.entities[idx];
+        let Some(receiver) = receiver else {
+            return true;
+        };
+        if !matches!(entity.node_type.as_str(), "Field" | "Method") {
+            return true;
+        }
+        let Some(owner) = entity.owner.as_deref() else {
+            return false;
+        };
+        named_types.contains(owner)
+            || matches!(receiver, treesitter::Receiver::Name(name) if name == owner)
+    }
 }
 
 /// Add every parsed entity as a node. Imports become nodes too, but are not
@@ -501,7 +538,8 @@ fn add_definitions(kg: &mut KnowledgeGraph, parsed_files: &[ParsedCodeFile]) -> 
         let file = parsed_file.path.as_str();
         for entity in &parsed_file.entities {
             if let Ok(node_id) = kg.add_node(code_node(entity, file)) {
-                defs.add(node_id, &entity.name, &entity.entity_type, file);
+                let (name, kind) = (&entity.name, &entity.entity_type);
+                defs.add(node_id, name, kind, &entity.definition, file);
             }
         }
     }
@@ -584,19 +622,24 @@ fn add_reference_edge(kg: &mut KnowledgeGraph, from: u64, to: u64, relation: &st
 /// 1. the referencing file itself;
 /// 2. files it imports, then files those re-export from (one hop);
 /// 3. the whole project, only if the name has 4+ characters and exactly
-///    one definition there, of whatever kind.
+///    one definition there, of whatever kind. A member access links there
+///    to a field or method only if its receiver or the file names the
+///    member's type (see [`Definitions::may_link_project_wide`]); `named_types`
+///    are the types the file names (see [`types_named_in`]).
 ///
 /// Only definitions of one of `kinds`, the kinds the reference can name
 /// (see [`treesitter::RefType::target_kinds`]), are candidates, in every
 /// scope. Within a scope, the kind that comes first in `kinds` wins.
 fn resolve_reference(
-    target_name: &str,
+    reference: &treesitter::CodeReference,
     kinds: &[&str],
     file: &str,
     imports: Option<&HashSet<String>>,
     transitive_imports: Option<&HashSet<String>>,
+    named_types: &HashSet<&str>,
     defs: &Definitions,
 ) -> Option<usize> {
+    let target_name = reference.target_name.as_str();
     let candidates = defs.by_lookup.get(target_name)?;
     let defined_in = |files: Option<&HashSet<String>>| {
         let files = files?;
@@ -608,12 +651,36 @@ fn resolve_reference(
         .or_else(|| defined_in(imports))
         .or_else(|| defined_in(transitive_imports))
         .or_else(|| {
-            if target_name.len() >= 4 {
-                defs.unique(candidates, kinds)
-            } else {
-                None
+            if target_name.len() < 4 {
+                return None;
             }
+            let receiver = reference.receiver.as_ref();
+            defs.unique(candidates, kinds)
+                .filter(|&idx| defs.may_link_project_wide(idx, receiver, named_types))
         })
+}
+
+/// The types that a parsed file defines or names on its own, as a type, in
+/// a call or (Python, TypeScript) in an import: the types whose members its
+/// member accesses may link to project-wide (see
+/// [`Definitions::may_link_project_wide`]). Not a type named only before a
+/// member, as `Path` in `pathlib.Path`.
+fn types_named_in(parsed_file: &ParsedCodeFile) -> HashSet<&str> {
+    let named = parsed_file.references.iter().filter(|reference| {
+        reference.receiver.is_none()
+            && matches!(
+                reference.ref_type,
+                treesitter::RefType::UsesType | treesitter::RefType::Calls
+            )
+    });
+    let defined = parsed_file
+        .entities
+        .iter()
+        .filter(|entity| matches!(entity.entity_type.as_str(), "Struct" | "Trait" | "Enum"));
+    named
+        .map(|reference| reference.target_name.as_str())
+        .chain(defined.map(|entity| entity.name.as_str()))
+        .collect()
 }
 
 /// Definitions that a Python `from module import *` makes visible in a
@@ -2995,5 +3062,300 @@ def _helper():
         assert!(references_to_entity(&kg, "Client.timeout").is_empty());
         assert!(references_to_entity(&kg, "send").is_empty());
         assert!(references_to_entity(&kg, "_helper").is_empty());
+    }
+
+    const ROUTING_PY: &str = r#"
+class APIRoute:
+    def __init__(self, status_code):
+        self.status_code = status_code
+"#;
+
+    const ARCHIVE_PY: &str = r#"
+class TarFile:
+    def __init__(self, format):
+        self.format = format
+
+    def basename(self):
+        return "archive"
+"#;
+
+    #[test]
+    fn test_bootstrap_python_member_access_names_no_member_of_an_unnamed_class() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("pkg/__init__.py", ""),
+                ("pkg/routing.py", ROUTING_PY),
+                ("pkg/archive.py", ARCHIVE_PY),
+                (
+                    "tests/test_app.py",
+                    r#"
+import os
+
+
+def test_status(client):
+    response = client.get("/")
+    assert response.status_code == 200
+    label = "{}".format(response)
+    return os.path.basename(label)
+"#,
+                ),
+                (
+                    "tests/test_routes.py",
+                    r#"
+from external.routing import APIRoute
+
+
+def check(route: APIRoute):
+    return route.status_code
+"#,
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // Nothing in test_app.py says that `response` is an `APIRoute`, a
+        // string a `TarFile` or `os.path` a `TarFile`, although each of
+        // these members is the only one of its name in the project.
+        assert_eq!(
+            references_to_entity(&kg, "APIRoute.status_code"),
+            refs(&[
+                ("pkg/routing.py", "writes"),
+                ("tests/test_routes.py", "reads")
+            ])
+        );
+        assert_eq!(
+            references_to_entity(&kg, "TarFile.format"),
+            refs(&[("pkg/archive.py", "writes")])
+        );
+        assert!(references_to_entity(&kg, "basename").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_member_access_links_project_wide_to_a_member_of_a_named_type() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "Widget.java",
+                    r#"
+package demo;
+
+public class Widget {
+    public int size;
+
+    public int compute() {
+        return size * 2;
+    }
+}
+"#,
+                ),
+                (
+                    "StringUtils.java",
+                    r#"
+package demo;
+
+public class StringUtils {
+    public static boolean isAlpha(String s) {
+        return true;
+    }
+}
+"#,
+                ),
+                (
+                    "Shop.java",
+                    r#"
+package demo;
+
+public class Shop {
+    public int run(Widget w) {
+        w.size = 3;
+        return w.compute();
+    }
+}
+"#,
+                ),
+                (
+                    "Report.java",
+                    r#"
+package demo;
+
+public class Report {
+    public int total(Box b, String s) {
+        if (StringUtils.isAlpha(s)) {
+            return 0;
+        }
+        return b.size + b.compute();
+    }
+}
+"#,
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // Shop.java names `Widget`; Report.java names `Box`, whose members
+        // the project does not define.
+        assert_eq!(
+            references_to_entity(&kg, "Widget.size"),
+            refs(&[("Shop.java", "writes")])
+        );
+        assert_eq!(
+            references_to_entity(&kg, "compute"),
+            refs(&[("Shop.java", "calls")])
+        );
+        // The receiver names the class.
+        assert_eq!(
+            references_to_entity(&kg, "isAlpha"),
+            refs(&[("Report.java", "calls")])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_typescript_and_rust_member_access_needs_a_named_type() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "api.ts",
+                    r#"
+export const api = {
+  fetchAll() {
+    return [];
+  },
+};
+
+export class Store {
+  reset() {}
+}
+"#,
+                ),
+                (
+                    "client.ts",
+                    "function load(client: Client) {\n  client.fetchAll();\n  getStore().reset();\n}\n",
+                ),
+                (
+                    "named.ts",
+                    "function clear(store: Store) {\n  store.reset();\n}\n",
+                ),
+            ],
+        );
+        let kg = indexed_from_scratch(dir.path());
+        // An object literal's method belongs to no type that a file could
+        // name.
+        assert!(references_to_entity(&kg, "fetchAll").is_empty());
+        assert_eq!(
+            references_to_entity(&kg, "reset"),
+            refs(&[("named.ts", "calls")])
+        );
+
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/glob.rs",
+                    r#"
+pub struct Glob {
+    pub pattern: String,
+}
+
+impl Glob {
+    pub fn as_str(&self) -> &str {
+        &self.pattern
+    }
+}
+"#,
+                ),
+                (
+                    "src/other.rs",
+                    "fn name(s: &String) -> &str {\n    s.as_str()\n}\n",
+                ),
+                (
+                    "src/named.rs",
+                    "fn name(g: &Glob) -> &str {\n    g.as_str()\n}\n",
+                ),
+            ],
+        );
+        let kg = indexed_from_scratch(dir.path());
+        assert_eq!(
+            references_to_entity(&kg, "as_str"),
+            refs(&[("src/named.rs", "calls")])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_go_package_member_still_links_project_wide() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "middleware/logger.go",
+                    "package middleware\n\nimport \"net/http\"\n\nfunc Logger(next http.Handler) http.Handler {\n\treturn next\n}\n",
+                ),
+                (
+                    "main.go",
+                    "package main\n\nimport \"example.com/app/middleware\"\n\nfunc main() {\n\tr.Use(middleware.Logger)\n}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // `middleware` is a package, and `Logger` a function, not a member.
+        assert_eq!(
+            references_to_entity(&kg, "Logger"),
+            refs(&[("main.go", "reads")])
+        );
+    }
+
+    #[test]
+    fn test_reindex_links_members_of_a_type_a_file_starts_to_name() {
+        let dir = tempdir().unwrap();
+        let widget = "package demo;\n\npublic class Widget {\n    public int size;\n}\n";
+        let report = "package demo;\n\npublic class Report {\n    public int total(Box b) {\n        return b.size;\n    }\n}\n";
+        write_files(
+            dir.path(),
+            &[("Widget.java", widget), ("Report.java", report)],
+        );
+        let mut kg = indexed_from_scratch(dir.path());
+        assert!(references_to_entity(&kg, "Widget.size").is_empty());
+
+        let report = report.replace("Box b", "Widget b");
+        write_files(dir.path(), &[("Report.java", &report)]);
+        reindex_file(&mut kg, dir.path(), "Report.java", &report);
+
+        assert_eq!(
+            references_to_entity(&kg, "Widget.size"),
+            refs(&[("Report.java", "reads")])
+        );
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
+        );
+
+        // Widget.java changes, and Report.java's link is found again from
+        // the definitions in the graph.
+        let widget = widget.replace(
+            "public int size;",
+            "public int size;\n    public int count;",
+        );
+        write_files(dir.path(), &[("Widget.java", &widget)]);
+        reindex_file(&mut kg, dir.path(), "Widget.java", &widget);
+
+        assert_eq!(
+            references_to_entity(&kg, "Widget.size"),
+            refs(&[("Report.java", "reads")])
+        );
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
+        );
     }
 }

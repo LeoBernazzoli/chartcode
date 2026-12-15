@@ -1584,6 +1584,35 @@ impl Receiver {
     }
 }
 
+/// The type that a definition is a member of, from the way the extractors
+/// in this file name and describe members: `User` for the field
+/// `User.email`, and for a method whose definition starts `User::save — `.
+/// A Go method names its type in its receiver instead: `func (u *User)
+/// Save()`. Type parameters are left out: `Parser` for `Parser<T>::parse`.
+/// None for definitions that are not members, and for methods of object
+/// literals, which belong to no type.
+pub fn member_owner<'a>(name: &'a str, entity_type: &str, definition: &'a str) -> Option<&'a str> {
+    let owner = match entity_type {
+        "Field" => name.split_once('.')?.0,
+        "Method" => match definition.split_once(" — ") {
+            Some((qualified, _)) => qualified.strip_suffix(name)?.strip_suffix("::")?,
+            None => go_receiver_type(definition)?,
+        },
+        _ => return None,
+    };
+    let owner = owner.split('<').next()?.trim();
+    (!owner.is_empty()).then_some(owner)
+}
+
+/// The type of the receiver of a Go method: `User` in `func (u *User)
+/// Save()`, in `func (User) Name()` and in `func (s *Set[K, V]) Get()`.
+fn go_receiver_type(definition: &str) -> Option<&str> {
+    let receiver = definition.strip_prefix("func (")?;
+    let receiver = receiver.split([')', '[']).next()?;
+    let receiver_type = receiver.split_whitespace().next_back()?;
+    Some(receiver_type.trim_start_matches('*'))
+}
+
 /// Parse Rust source and return its definitions only (no references).
 pub fn parse_rust_code(source: &str, file_path: &str) -> Vec<CodeEntity> {
     parse_rust_code_with_references(source, file_path).0
@@ -3117,6 +3146,28 @@ public record struct Money(decimal Amount);
                 "{expression}"
             );
         }
+    }
+
+    #[test]
+    fn test_member_owner_is_the_type_a_member_belongs_to() {
+        let owner = member_owner;
+        assert_eq!(owner("User.email", "Field", "email: str"), Some("User"));
+        let save = "User::save — def save(self):";
+        assert_eq!(owner("save", "Method", save), Some("User"));
+        let new = "CounterWriter<W>::new — pub(crate) fn new(wtr: W) -> CounterWriter<W> {";
+        assert_eq!(owner("new", "Method", new), Some("CounterWriter"));
+        let render = "func (a *Article) Render(w http.ResponseWriter) error {";
+        assert_eq!(owner("Render", "Method", render), Some("Article"));
+        let get = "func (s Set[T]) Get() T {";
+        assert_eq!(owner("Get", "Method", get), Some("Set"));
+        let put = "func (m *Map[K, V]) Put(key K, value V) {";
+        assert_eq!(owner("Put", "Method", put), Some("Map"));
+        let name = "func (User) Name() string {";
+        assert_eq!(owner("Name", "Method", name), Some("User"));
+        // A method of an object literal belongs to no type.
+        assert_eq!(owner("formatError", "Method", "formatError(opts) {"), None);
+        assert_eq!(owner("main", "Function", "fn main() {"), None);
+        assert_eq!(owner("User", "Struct", "class User:"), None);
     }
 
     /// What the reference of `ref_type` to `name` in `refs` names its
