@@ -160,6 +160,84 @@ struct IndexedEntity {
     name: String,
     node_type: String,
     file: String,
+    /// For a Rust method or field, the name of its type (see
+    /// [`rust_owner`]).
+    owner: Option<String>,
+    /// For a Rust field without `pub`, the directory of the files that
+    /// can name it besides its own (see [`rust_private_scope`]).
+    private_to: Option<String>,
+}
+
+/// The name of the type that a Rust method or field belongs to: `Sunk`
+/// for a method recorded as `Sunk<'a>::bytes — ...` and for the field
+/// `Sunk.bytes`. `None` if no file names that type by a bare name (see
+/// [`rust_type_name`]).
+/// Where Rust lets the other files of a project name a field without
+/// `pub`: in the modules below its own. Below `lib.rs`, `main.rs` and
+/// `mod.rs`, and below a crate root of `tests`, `examples`, `benches` or
+/// `bin`, are the files of its directory; below `walk.rs`, those of
+/// `walk/`. `None` for any other definition, and for a field with `pub`,
+/// even `pub(crate)`.
+fn rust_private_scope(file: &str, node_type: &str, definition: &str) -> Option<String> {
+    if node_type != "Field" || definition.starts_with("pub") {
+        return None;
+    }
+    let (dir, name) = file.rsplit_once('/').unwrap_or(("", file));
+    let parent = dir.rsplit('/').next().unwrap_or(dir);
+    let root = matches!(name, "lib.rs" | "main.rs" | "mod.rs" | "build.rs")
+        || matches!(parent, "tests" | "examples" | "benches" | "bin");
+    Some(if root { dir } else { file.strip_suffix(".rs")? }.to_string())
+}
+
+/// Whether `file` is in the directory `dir` or below it. Every file is
+/// below the project root, "".
+fn in_directory(file: &str, dir: &str) -> bool {
+    dir.is_empty()
+        || file
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn rust_owner(name: &str, node_type: &str, definition: &str) -> Option<String> {
+    let owner = match node_type {
+        "Method" => {
+            let (path, _) = definition.split_once(" — ")?;
+            path.strip_suffix(name)?.strip_suffix("::")?
+        }
+        "Field" => name.split_once('.')?.0,
+        _ => return None,
+    };
+    rust_type_name(owner).map(str::to_string)
+}
+
+/// The bare name of a Rust type, as a file names it: `Sunk` for
+/// `&'a mut Sunk<'a>`. `None` for a path such as `std::io::Error`, the
+/// type of an `impl From<NoError> for std::io::Error`, and for a type
+/// parameter such as the `M` of `impl<M: Matcher> Matcher for &M`: no
+/// type of the project has that name.
+fn rust_type_name(text: &str) -> Option<&str> {
+    let mut rest = text.trim();
+    loop {
+        let stripped = if let Some(after) = rest.strip_prefix('&') {
+            after
+        } else if rest.starts_with('\'') {
+            rest.split_once(' ').map_or("", |(_, after)| after)
+        } else if let Some(after) = rest
+            .strip_prefix("mut ")
+            .or_else(|| rest.strip_prefix("dyn "))
+        {
+            after
+        } else {
+            break;
+        };
+        rest = stripped.trim_start();
+    }
+    let name = rest.split('<').next().unwrap_or(rest).trim();
+    let identifier = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let mut chars = name.chars();
+    let type_parameter =
+        chars.next().is_some_and(|c| c.is_ascii_uppercase()) && chars.all(|c| c.is_ascii_digit());
+    (identifier && !type_parameter).then_some(name)
 }
 
 fn entity_lookup_keys(name: &str) -> Vec<String> {
@@ -342,7 +420,9 @@ impl Project {
             if file.ends_with(".rs")
                 && let Some(paths) = rust_paths::use_paths(imp)
             {
-                let resolved = paths.iter().filter_map(|path| self.resolve_use(path, file));
+                let resolved = paths
+                    .iter()
+                    .filter_map(|path| self.resolve_use(&path.names, file));
                 imported_files.extend(resolved);
                 continue;
             }
@@ -378,6 +458,60 @@ impl Project {
         resolve_import(module, file, &self.files)
     }
 
+    /// What the references of the Rust file `parsed_file` can name in
+    /// other files (see [`RustScope`]).
+    fn rust_scope(&self, parsed_file: &ParsedCodeFile) -> RustScope {
+        let file = parsed_file.path.as_str();
+        let (mut external, mut internal) = (HashSet::new(), HashSet::new());
+        let mut named: HashSet<String> = HashSet::new();
+        let paths = parsed_file
+            .imports
+            .iter()
+            .filter_map(|imp| rust_paths::use_paths(imp));
+        for path in paths.flatten() {
+            // A path leads outside the project if it does not start with
+            // `crate`, `self` or `super` and does not lead to a project file.
+            let relative = matches!(path.names[0].as_str(), "crate" | "self" | "super");
+            let module_file = self.resolve_use(&path.names, file);
+            if !relative && module_file.is_none() {
+                external.extend(path.binding);
+                continue;
+            }
+            if path.glob {
+                // `use a::module::*` names the types of that module, and
+                // `use a::Enum::*`, which imports its variants, that enum.
+                let last = path.names.last();
+                if let Some(enum_name) = last.filter(|name| name.starts_with(char::is_uppercase)) {
+                    named.insert(enum_name.clone());
+                } else if let Some(module_file) = module_file {
+                    named.extend(self.defs.type_names(&module_file).map(str::to_string));
+                }
+                continue;
+            }
+            // `use a::Trait as _` imports the trait for its methods only.
+            named.extend(path.names.last().cloned());
+            internal.extend(path.binding);
+        }
+        external.retain(|name| !internal.contains(name));
+        named.extend(internal);
+        for entity in &parsed_file.entities {
+            if matches!(entity.entity_type.as_str(), "Struct" | "Enum" | "Trait") {
+                named.insert(entity.name.clone());
+            }
+        }
+        for reference in &parsed_file.references {
+            if reference.ref_type == treesitter::RefType::UsesType {
+                named.insert(reference.target_name.clone());
+            }
+        }
+        named.retain(|name| !external.contains(name));
+        RustScope {
+            file: file.to_string(),
+            external,
+            named,
+        }
+    }
+
     /// Add the reference edges of a parsed file, from its file node: to the
     /// public module-level definitions of the modules it imports with `*`,
     /// and to the definition each reference resolves to (see
@@ -410,13 +544,19 @@ impl Project {
                 add_reference_edge(kg, file_node_id, target_id, "uses_type", file);
             }
         }
+        let rust_scope = file.ends_with(".rs").then(|| self.rust_scope(parsed_file));
         for reference in &parsed_file.references {
+            let reach = |idx: usize| match &rust_scope {
+                Some(scope) => scope.reach(reference, &self.defs.entities[idx], &self.defs),
+                None => Reach::Yes,
+            };
             let target = resolve_reference(
                 &reference.target_name,
                 reference.ref_type.target_kinds(language),
                 file,
                 imports,
                 transitive,
+                &reach,
                 &self.defs,
             );
             if let Some(target_idx) = target {
@@ -424,6 +564,73 @@ impl Project {
                 let target_id = self.defs.entities[target_idx].id;
                 add_reference_edge(kg, file_node_id, target_id, relation, file);
             }
+        }
+    }
+}
+
+/// Whether a reference can name a definition of another file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// It cannot.
+    No,
+    /// It can.
+    Yes,
+    /// It can, and its file names the definition's type: of several
+    /// candidates, those are the likelier.
+    Named,
+}
+
+/// What the references of a Rust file can name in other files.
+///
+/// A type name can name a definition there, unless the file imports that
+/// name from outside the project, as `use serde::de::Error` imports
+/// `Error`. A method call only reaches the methods of a type that the
+/// file names, and so does a call by path such as `Type::new()`: methods
+/// named `as_ref`, `clone` or `is_empty` are too common for their name
+/// alone to say which one a call means. A method call cannot reach a free
+/// function either, only a function that may be a trait's provided
+/// method: one defined in a file that defines a trait. The file need not
+/// name that trait, which a call on a `dyn Trait` value does not. A field
+/// access reaches any field that Rust lets the file see, those of a type
+/// the file names first: a field without `pub` only from the modules
+/// below its own (see [`rust_private_scope`]).
+struct RustScope {
+    /// The file.
+    file: String,
+    /// The names its `use` declarations bind only to items outside the
+    /// project.
+    external: HashSet<String>,
+    /// The types and traits it names: those it defines or names as a
+    /// type, those its `use` declarations import and those of the modules
+    /// it imports with `*`, less the `external` ones.
+    named: HashSet<String>,
+}
+
+impl RustScope {
+    /// Whether `reference` can name `entity`, defined in another file.
+    fn reach(
+        &self,
+        reference: &treesitter::CodeReference,
+        entity: &IndexedEntity,
+        defs: &Definitions,
+    ) -> Reach {
+        use treesitter::RefType::*;
+        if let Some(dir) = &entity.private_to
+            && !in_directory(&self.file, dir)
+        {
+            return Reach::No;
+        }
+        let named = (entity.owner.as_ref()).is_some_and(|owner| self.named.contains(owner));
+        let reaches = match (&reference.ref_type, entity.node_type.as_str()) {
+            (UsesType, _) => !self.external.contains(&reference.target_name),
+            (_, "Method") => named,
+            (MethodCall, kind) => kind == "Function" && defs.defines_trait(&entity.file),
+            _ => true,
+        };
+        match (reaches, named) {
+            (false, _) => Reach::No,
+            (true, false) => Reach::Yes,
+            (true, true) => Reach::Named,
         }
     }
 }
@@ -456,23 +663,30 @@ impl Definitions {
 
         let mut defs = Definitions::default();
         for (node, path) in others.into_iter().chain(in_file.map(|node| (node, file))) {
-            defs.add(node.id, &node.name, &node.node_type, path);
+            defs.add(node.id, &node.name, &node.node_type, &node.definition, path);
         }
         defs
     }
 
     /// Index a definition under its full and short name. Imports and file
     /// nodes are not candidates for reference resolution.
-    fn add(&mut self, id: NodeId, name: &str, node_type: &str, file: &str) {
+    fn add(&mut self, id: NodeId, name: &str, node_type: &str, definition: &str, file: &str) {
         if node_type == "Import" || node_type == "File" {
             return;
         }
         let candidate_idx = self.entities.len();
+        let rust = file.ends_with(".rs");
+        let owner = rust
+            .then(|| rust_owner(name, node_type, definition))
+            .flatten();
+        let private_to = (rust.then(|| rust_private_scope(file, node_type, definition))).flatten();
         self.entities.push(IndexedEntity {
             id,
             name: name.to_string(),
             node_type: node_type.to_string(),
             file: file.to_string(),
+            owner,
+            private_to,
         });
         self.by_file
             .entry(file.to_string())
@@ -490,22 +704,47 @@ impl Definitions {
         kinds.iter().position(|kind| *kind == node_type)
     }
 
-    /// The one of `candidates`, defined in a file that `in_scope` accepts,
-    /// whose kind comes first in `kinds`; the first of them if several
-    /// have that kind.
+    /// What a scope makes of a name: of `candidates`, those that
+    /// `in_scope` accepts, the first of the kind that comes first in
+    /// `kinds`, and whether it is the only one of that kind. `None` if the
+    /// scope has no candidate.
     fn find(
         &self,
         candidates: &[usize],
         kinds: &[&str],
-        in_scope: impl Fn(&str) -> bool,
-    ) -> Option<usize> {
-        candidates
+        in_scope: impl Fn(usize) -> bool,
+    ) -> Option<(usize, bool)> {
+        let ranked: Vec<(usize, usize)> = candidates
             .iter()
             .copied()
-            .filter(|&idx| in_scope(&self.entities[idx].file))
+            .filter(|&idx| in_scope(idx))
             .filter_map(|idx| Some((self.kind_rank(idx, kinds)?, idx)))
-            .min_by_key(|&(rank, _)| rank)
-            .map(|(_, idx)| idx)
+            .collect();
+        let best = ranked.iter().map(|&(rank, _)| rank).min()?;
+        let mut likeliest = ranked
+            .iter()
+            .filter(|&&(rank, _)| rank == best)
+            .map(|&(_, idx)| idx);
+        let first = likeliest.next()?;
+        Some((first, likeliest.next().is_none()))
+    }
+
+    /// Whether `file` defines a trait.
+    fn defines_trait(&self, file: &str) -> bool {
+        let indexes = self.by_file.get(file).map_or(&[][..], Vec::as_slice);
+        indexes
+            .iter()
+            .any(|&idx| self.entities[idx].node_type == "Trait")
+    }
+
+    /// The names of the structs, enums and traits that `file` defines.
+    fn type_names(&self, file: &str) -> impl Iterator<Item = &str> {
+        let indexes = self.by_file.get(file).map_or(&[][..], Vec::as_slice);
+        indexes.iter().filter_map(|&idx| {
+            let entity = &self.entities[idx];
+            matches!(entity.node_type.as_str(), "Struct" | "Enum" | "Trait")
+                .then_some(entity.name.as_str())
+        })
     }
 
     /// The first of `candidates`, if they are all the same definition and
@@ -529,7 +768,8 @@ fn add_definitions(kg: &mut KnowledgeGraph, parsed_files: &[ParsedCodeFile]) -> 
         let file = parsed_file.path.as_str();
         for entity in &parsed_file.entities {
             if let Ok(node_id) = kg.add_node(code_node(entity, file)) {
-                defs.add(node_id, &entity.name, &entity.entity_type, file);
+                let (name, kind) = (&entity.name, &entity.entity_type);
+                defs.add(node_id, name, kind, &entity.definition, file);
             }
         }
     }
@@ -616,32 +856,51 @@ fn add_reference_edge(kg: &mut KnowledgeGraph, from: u64, to: u64, relation: &st
 ///
 /// Only definitions of one of `kinds`, the kinds the reference can name
 /// (see [`treesitter::RefType::target_kinds`]), are candidates, in every
-/// scope. Within a scope, the kind that comes first in `kinds` wins.
+/// scope, and outside the file only those that `reach` does not rule out;
+/// if some of a scope's candidates are [`Reach::Named`], only those. The
+/// first scope that has a candidate decides. Within it, the kind that
+/// comes first in `kinds` wins, and of several of that kind, the first in
+/// path order. The imports of a Rust file are the exception: if they
+/// define the name more than once with that kind, such as two imported
+/// modules that both define `fn new`, the reference stays unlinked.
 fn resolve_reference(
     target_name: &str,
     kinds: &[&str],
     file: &str,
     imports: Option<&HashSet<String>>,
     transitive_imports: Option<&HashSet<String>>,
+    reach: &dyn Fn(usize) -> Reach,
     defs: &Definitions,
 ) -> Option<usize> {
     let candidates = defs.by_lookup.get(target_name)?;
     let defined_in = |files: Option<&HashSet<String>>| {
         let files = files?;
-        defs.find(candidates, kinds, |candidate_file| {
-            files.contains(candidate_file)
+        let in_files = |idx: usize| files.contains(&defs.entities[idx].file);
+        (defs.find(candidates, kinds, |idx| {
+            in_files(idx) && reach(idx) == Reach::Named
+        }))
+        .or_else(|| {
+            defs.find(candidates, kinds, |idx| {
+                in_files(idx) && reach(idx) != Reach::No
+            })
         })
     };
-    defs.find(candidates, kinds, |candidate_file| candidate_file == file)
-        .or_else(|| defined_in(imports))
-        .or_else(|| defined_in(transitive_imports))
+    let first = |(first, _only)| Some(first);
+    let closest = defs
+        .find(candidates, kinds, |idx| defs.entities[idx].file == file)
+        .map(first)
         .or_else(|| {
-            if target_name.len() >= 4 {
-                defs.unique(candidates, kinds)
-            } else {
-                None
-            }
+            let (first, only) = defined_in(imports)?;
+            Some((only || !file.ends_with(".rs")).then_some(first))
         })
+        .or_else(|| defined_in(transitive_imports).map(first));
+    match closest {
+        Some(found) => found,
+        None if target_name.len() >= 4 => defs
+            .unique(candidates, kinds)
+            .filter(|&idx| reach(idx) != Reach::No),
+        None => None,
+    }
 }
 
 /// Definitions that a Python `from module import *` makes visible in a
@@ -1446,6 +1705,61 @@ mod tests {
     }
 
     #[test]
+    fn test_rust_owner_is_the_bare_name_of_the_type() {
+        assert_eq!(rust_type_name("Sunk<'a>"), Some("Sunk"));
+        assert_eq!(rust_type_name("&'a mut Sunk<'a>"), Some("Sunk"));
+        assert_eq!(rust_type_name("dyn Flag"), Some("Flag"));
+        // Type parameters, and a path that no file names by a bare name.
+        assert_eq!(rust_type_name("&'a M"), None);
+        assert_eq!(rust_type_name("T2"), None);
+        assert_eq!(rust_type_name("std::io::Error"), None);
+
+        let method = "Sunk<'a>::bytes — pub fn bytes(&self) -> &'a [u8] {";
+        assert_eq!(
+            rust_owner("bytes", "Method", method).as_deref(),
+            Some("Sunk")
+        );
+        let field = rust_owner("Sunk.bytes", "Field", "bytes: &'a [u8]");
+        assert_eq!(field.as_deref(), Some("Sunk"));
+        assert_eq!(
+            rust_owner("new", "Function", "pub fn new() -> Self {"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_rust_fields_without_pub_are_seen_below_their_module() {
+        let scope = |file, definition| rust_private_scope(file, "Field", definition);
+        let lib = scope("crates/matcher/src/lib.rs", "end: usize");
+        assert_eq!(lib.as_deref(), Some("crates/matcher/src"));
+        let module = scope("crates/searcher/src/searcher/mod.rs", "passthru: bool");
+        assert_eq!(module.as_deref(), Some("crates/searcher/src/searcher"));
+        let file = scope("crates/searcher/src/testutil.rs", "passthru: bool");
+        assert_eq!(file.as_deref(), Some("crates/searcher/src/testutil"));
+        assert_eq!(
+            scope("tests/util.rs", "dir: PathBuf").as_deref(),
+            Some("tests")
+        );
+        assert_eq!(scope("main.rs", "verbose: bool").as_deref(), Some(""));
+        assert_eq!(scope("src/config.rs", "pub(crate) word: bool"), None);
+        assert_eq!(scope("src/config.rs", "pub word: bool"), None);
+        let method = "Config::word — fn word(&self) -> bool {";
+        assert_eq!(rust_private_scope("src/config.rs", "Method", method), None);
+
+        let searcher = "crates/searcher/src/searcher";
+        assert!(in_directory(
+            "crates/searcher/src/searcher/glue.rs",
+            searcher
+        ));
+        assert!(!in_directory("crates/searcher/src/searcher.rs", searcher));
+        assert!(!in_directory(
+            "crates/searcher/src/searcher_util.rs",
+            searcher
+        ));
+        assert!(in_directory("build.rs", ""));
+    }
+
+    #[test]
     fn test_entity_lookup_keys_include_short_name_once() {
         assert_eq!(entity_lookup_keys("Node"), vec!["Node".to_string()]);
         assert_eq!(
@@ -1776,6 +2090,272 @@ fn skip_bom(mut builder: GitignoreBuilder) {
             assert!(used_by_hyperlink(printer_util));
             assert!(!used_by_hyperlink(matcher_util));
         }
+    }
+
+    #[test]
+    fn test_bootstrap_only_rust_imports_that_define_a_name_twice_link_neither() {
+        let dir = tempdir().unwrap();
+        // `Graph::new()` and `Node::new()` are both recorded as a call to
+        // `new`: only the type before `::` would tell the two apart.
+        let (graph, node) = ("src/graph.rs", "src/node.rs");
+        let (both, one) = ("src/both.rs", "src/one.rs");
+        // A TypeScript reference links to the first in path order.
+        let (ts_a, ts_b, ts_main) = ("web/a.ts", "web/b.ts", "web/main.ts");
+        let rust_type = |name: &str| {
+            format!(
+                "pub struct {name};\n\nimpl {name} {{\n    pub fn new() -> {name} {{\n        {name}\n    }}\n}}\n"
+            )
+        };
+        write_files(
+            dir.path(),
+            &[
+                ("src/lib.rs", "mod both;\nmod graph;\nmod node;\nmod one;\n"),
+                (graph, &rust_type("Graph")),
+                (node, &rust_type("Node")),
+                (
+                    both,
+                    "use crate::{graph::Graph, node::Node};\n\n\
+                     fn make() -> (Graph, Node) {\n    (Graph::new(), Node::new())\n}\n",
+                ),
+                (
+                    one,
+                    "use crate::graph::Graph;\n\nfn make() -> Graph {\n    Graph::new()\n}\n",
+                ),
+                (ts_a, "export function helper() {}\n"),
+                (
+                    ts_b,
+                    "export function helper() {}\nexport function other() {}\n",
+                ),
+                (
+                    ts_main,
+                    "import { helper } from './a';\nimport { other } from './b';\n\nhelper();\nother();\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(referencing_files(&kg, "new", graph), [one]);
+        assert!(referencing_files(&kg, "new", node).is_empty());
+        assert_eq!(referencing_files(&kg, "helper", ts_a), [ts_main]);
+        assert!(referencing_files(&kg, "helper", ts_b).is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_rust_names_imported_from_outside_the_project_name_nothing_in_it() {
+        let dir = tempdir().unwrap();
+        // `Debug` in flags.rs is the trait of `std::fmt`, not the struct of
+        // defs.rs, although the project defines no other `Debug`.
+        let (defs, flags, doc) = ("src/defs.rs", "src/flags.rs", "src/doc.rs");
+        write_files(
+            dir.path(),
+            &[
+                ("src/lib.rs", "mod defs;\nmod doc;\nmod flags;\n"),
+                (defs, "pub struct Debug;\n"),
+                (flags, "use std::fmt::Debug;\n\npub trait Flag: Debug {}\n"),
+                (
+                    doc,
+                    "use crate::defs::Debug;\n\nfn document(flag: Debug) {}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // defs.rs names its own `Debug` too.
+        let users = referencing_files(&kg, "Debug", defs);
+        assert!(users.contains(&doc.to_string()));
+        assert!(!users.contains(&flags.to_string()));
+    }
+
+    #[test]
+    fn test_bootstrap_rust_method_calls_name_methods_of_the_types_a_file_names() {
+        let dir = tempdir().unwrap();
+        // The project defines `is_empty` once, but a call on a `Vec` does
+        // not mean it: only a file that names `GlobSet` may.
+        let set = "src/set.rs";
+        let (named, unnamed, module) = ("src/named.rs", "src/unnamed.rs", "src/module.rs");
+        let vec_is_empty = "fn check(v: Vec<u8>) -> bool {\n    v.is_empty()\n}\n";
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/lib.rs",
+                    "mod module;\nmod named;\nmod set;\nmod unnamed;\n",
+                ),
+                (
+                    set,
+                    "pub struct GlobSet;\n\nimpl GlobSet {\n    pub fn is_empty(&self) -> bool {\n        true\n    }\n}\n",
+                ),
+                (
+                    named,
+                    "use crate::set::GlobSet;\n\nfn check(set: &GlobSet) -> bool {\n    set.is_empty()\n}\n",
+                ),
+                (unnamed, vec_is_empty),
+                // Importing the module does not name the type.
+                (module, &format!("use crate::set;\n\n{vec_is_empty}")),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(referencing_files(&kg, "is_empty", set), [named]);
+    }
+
+    #[test]
+    fn test_bootstrap_rust_method_calls_reach_provided_methods_not_free_functions() {
+        let dir = tempdir().unwrap();
+        let (util, flag) = ("src/util.rs", "src/flag.rs");
+        let (method, path, complete) = ("src/method.rs", "src/path.rs", "src/complete.rs");
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/lib.rs",
+                    "mod complete;\nmod flag;\nmod method;\nmod path;\nmod util;\n",
+                ),
+                (util, "pub fn truncate(s: &str) -> &str {\n    s\n}\n"),
+                (
+                    flag,
+                    "pub trait Flag {\n    fn doc_choices(&self) -> Vec<String> {\n        Vec::new()\n    }\n}\n\n\
+                     pub fn flags() -> Vec<Box<dyn Flag>> {\n    Vec::new()\n}\n",
+                ),
+                // `Vec::truncate`, not the function of util.rs.
+                (
+                    method,
+                    "use crate::util;\n\nfn shorten(mut v: Vec<u8>) {\n    v.truncate(1);\n}\n",
+                ),
+                (
+                    path,
+                    "use crate::util;\n\nfn shorten(s: &str) -> &str {\n    util::truncate(s)\n}\n",
+                ),
+                // A call on a `dyn Flag` that the file never names.
+                (
+                    complete,
+                    "use crate::flag;\n\nfn complete() {\n    for flag in flag::flags() {\n        flag.doc_choices();\n    }\n}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(referencing_files(&kg, "truncate", util), [path]);
+        assert_eq!(referencing_files(&kg, "doc_choices", flag), [complete]);
+    }
+
+    #[test]
+    fn test_bootstrap_rust_field_accesses_prefer_the_types_a_file_names() {
+        let dir = tempdir().unwrap();
+        let (report, stats) = ("src/report.rs", "src/stats.rs");
+        let (named, unnamed) = ("src/named.rs", "src/unnamed.rs");
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/lib.rs",
+                    "mod named;\nmod report;\nmod stats;\nmod unnamed;\n",
+                ),
+                (
+                    report,
+                    "pub struct Report {\n    pub added: usize,\n}\n\npub fn report() -> Report {\n    todo!()\n}\n",
+                ),
+                (stats, "pub struct Stats {\n    pub added: usize,\n}\n"),
+                // Both imported modules define a field `added`.
+                (
+                    named,
+                    "use crate::{report, stats::Stats};\n\nfn added(stats: &Stats) -> usize {\n    stats.added\n}\n",
+                ),
+                // A file can read a field of a type it does not name.
+                (
+                    unnamed,
+                    "use crate::report;\n\nfn added() -> usize {\n    report::report().added\n}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(referencing_files(&kg, "Stats.added", stats), [named]);
+        assert_eq!(referencing_files(&kg, "Report.added", report), [unnamed]);
+    }
+
+    #[test]
+    fn test_bootstrap_rust_fields_without_pub_are_seen_only_below_their_module() {
+        let dir = tempdir().unwrap();
+        // `Match.end` has no `pub`: Rust lets only the matcher crate read
+        // it. The printer reads the `end` of a `Range`.
+        let matcher = "crates/matcher/src/lib.rs";
+        let (lines, printer) = ("crates/matcher/src/lines.rs", "crates/printer/src/lib.rs");
+        write_files(
+            dir.path(),
+            &[
+                ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+                (
+                    "crates/matcher/Cargo.toml",
+                    "[package]\nname = \"grep-matcher\"\n",
+                ),
+                (
+                    matcher,
+                    "mod lines;\n\npub struct Match {\n    end: usize,\n}\n",
+                ),
+                (
+                    lines,
+                    "use crate::Match;\n\nfn end(m: &Match) -> usize {\n    m.end\n}\n",
+                ),
+                (
+                    "crates/printer/Cargo.toml",
+                    "[package]\nname = \"grep-printer\"\n",
+                ),
+                (
+                    printer,
+                    "use grep_matcher::Match;\n\nfn end(m: &Match, range: std::ops::Range<usize>) -> usize {\n    range.end\n}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(referencing_files(&kg, "Match.end", matcher), [lines]);
+    }
+
+    #[test]
+    fn test_bootstrap_rust_globs_name_the_types_of_a_module_or_one_enum() {
+        let dir = tempdir().unwrap();
+        // `use ignore::WalkState::*` imports the variants of `WalkState`,
+        // not the other types of lib.rs: `drop(tx)` is not `TempDir::drop`.
+        // `use crate::*` imports them all.
+        let lib = "crates/ignore/src/lib.rs";
+        let (walk, util) = (
+            "crates/ignore/examples/walk.rs",
+            "crates/ignore/src/util.rs",
+        );
+        write_files(
+            dir.path(),
+            &[
+                ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+                ("crates/ignore/Cargo.toml", "[package]\nname = \"ignore\"\n"),
+                (
+                    lib,
+                    "mod util;\n\npub enum WalkState {\n    Continue,\n    Quit,\n}\n\n\
+                     pub struct TempDir;\n\nimpl TempDir {\n    pub fn path(&self) -> &str {\n        \"\"\n    }\n}\n\n\
+                     impl Drop for TempDir {\n    fn drop(&mut self) {}\n}\n\n\
+                     pub fn temp_dir() -> TempDir {\n    TempDir\n}\n",
+                ),
+                (
+                    walk,
+                    "use ignore::WalkState::*;\n\nfn main() {\n    let tx = vec![Continue, Quit];\n    drop(tx);\n}\n",
+                ),
+                (
+                    util,
+                    "use crate::*;\n\nfn show() -> usize {\n    temp_dir().path().len()\n}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert!(referencing_files(&kg, "drop", lib).is_empty());
+        assert_eq!(referencing_files(&kg, "path", lib), [util]);
     }
 
     #[test]

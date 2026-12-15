@@ -209,14 +209,29 @@ fn deepest_module_file(root: &str, modules: &[String], all_files: &HashSet<Strin
     deepest
 }
 
-/// The paths that the Rust `use` declaration `text` imports, each as its
-/// names, or `None` if `text` is not a `use` declaration.
+/// A path that a Rust `use` declaration imports.
+#[derive(Debug, PartialEq)]
+pub(crate) struct UsePath {
+    /// The names of the path, which ends at the module or the item it
+    /// imports.
+    pub(crate) names: Vec<String>,
+    /// The name the path binds in the importing module: its alias or its
+    /// last name. `None` for a glob (`*`) and for `as _`.
+    pub(crate) binding: Option<String>,
+    /// Whether the path ends in `*`, which imports every public item of
+    /// the module it names.
+    pub(crate) glob: bool,
+}
+
+/// The paths that the Rust `use` declaration `text` imports, or `None` if
+/// `text` is not a `use` declaration.
 ///
 /// Groups are expanded, and an alias, a leading `::`, a trailing `*` and a
 /// trailing `self` are dropped, so that each path ends at the module or the
 /// item it imports: `pub use crate::{a::X, b::{self, Y as Z}};` imports
-/// `crate::a::X`, `crate::b` and `crate::b::Y`.
-pub(crate) fn use_paths(text: &str) -> Option<Vec<Vec<String>>> {
+/// `crate::a::X`, `crate::b` and `crate::b::Y`, which it binds to `X`, `b`
+/// and `Z`.
+pub(crate) fn use_paths(text: &str) -> Option<Vec<UsePath>> {
     let text = strip_comments(text)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -232,7 +247,7 @@ pub(crate) fn use_paths(text: &str) -> Option<Vec<Vec<String>>> {
 
 /// Add the paths of the use tree `tree`, under the path `prefix`, to
 /// `paths`. A group, `{...}`, can only end a tree.
-fn expand_use_tree(prefix: &str, tree: &str, paths: &mut Vec<Vec<String>>) {
+fn expand_use_tree(prefix: &str, tree: &str, paths: &mut Vec<UsePath>) {
     let tree = tree.trim();
     if let (Some(open), Some(close)) = (tree.find('{'), tree.rfind('}'))
         && open < close
@@ -246,17 +261,31 @@ fn expand_use_tree(prefix: &str, tree: &str, paths: &mut Vec<Vec<String>>) {
         return;
     }
     let path = format!("{prefix}{tree}");
-    let unaliased = path.split(" as ").next().unwrap_or_default();
+    let (unaliased, alias) = match path.split_once(" as ") {
+        Some((unaliased, alias)) => (unaliased, Some(alias.trim())),
+        None => (path.as_str(), None),
+    };
     let mut names: Vec<String> = unaliased
         .split("::")
         .map(|name| name.trim().trim_start_matches("r#").to_string())
         .filter(|name| !name.is_empty())
         .collect();
+    let glob = names.last().is_some_and(|name| name == "*");
     if matches!(names.last().map(String::as_str), Some("*" | "self")) {
         names.pop();
     }
+    let binding = match alias {
+        Some("_") => None,
+        Some(alias) => Some(alias.trim_start_matches("r#").to_string()),
+        None if glob => None,
+        None => names.last().cloned(),
+    };
     if !names.is_empty() {
-        paths.push(names);
+        paths.push(UsePath {
+            names,
+            binding,
+            glob,
+        });
     }
 }
 
@@ -357,7 +386,33 @@ mod tests {
 
     /// The paths of a `use` declaration, as `a::b::c`.
     fn joined_paths(text: &str) -> Option<Vec<String>> {
-        use_paths(text).map(|paths| paths.iter().map(|path| path.join("::")).collect())
+        use_paths(text).map(|paths| paths.iter().map(|path| path.names.join("::")).collect())
+    }
+
+    #[test]
+    fn test_use_paths_bind_the_alias_or_the_last_name() {
+        let bindings = |text| -> Vec<Option<String>> {
+            let paths = use_paths(text).unwrap();
+            paths.into_iter().map(|path| path.binding).collect()
+        };
+        let named = |names: &[&str]| -> Vec<Option<String>> {
+            names.iter().map(|name| Some(name.to_string())).collect()
+        };
+        assert_eq!(
+            bindings("use crate::{a::X, b::{self, Y as Z}, r#type::Kind};"),
+            named(&["X", "b", "Z", "Kind"])
+        );
+        assert_eq!(
+            bindings("use std::io::{self as stdio, Write as _};"),
+            [Some("stdio".to_string()), None]
+        );
+        assert_eq!(bindings("use super::*;"), [None]);
+        let globs = |text| -> Vec<bool> {
+            let paths = use_paths(text).unwrap();
+            paths.into_iter().map(|path| path.glob).collect()
+        };
+        assert_eq!(globs("use super::{*, a::X, b::*};"), [true, false, true]);
+        assert_eq!(globs("use std::io::Write as _;"), [false]);
     }
 
     #[test]
