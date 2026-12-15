@@ -61,10 +61,14 @@ fn is_source_path(relative_path: &str) -> bool {
 }
 
 /// The walk over a project's files: `.gitignore` and similar files are
-/// honoured, hidden files are included.
+/// honoured, hidden files are included. Each directory is read in name
+/// order, not in the order the file system lists it, which differs
+/// between file systems and machines: the order of the files decides the
+/// node ids and, between two definitions equally in scope, which one a
+/// reference links to.
 fn project_walk(base_dir: &Path) -> ignore::WalkBuilder {
     let mut walk = ignore::WalkBuilder::new(base_dir);
-    walk.hidden(false);
+    walk.hidden(false).sort_by_file_name(|a, b| a.cmp(b));
     walk
 }
 
@@ -1349,6 +1353,29 @@ class OwnerController {
             ["packages/app/src/main.ts"]
         );
         assert!(referencing_files(&kg, "shared", "packages/other/src/shared.ts").is_empty());
+    }
+
+    #[test]
+    fn test_files_are_indexed_in_name_order() {
+        let dir = tempdir().unwrap();
+        // Created out of name order: depending on the file system, a
+        // directory lists its files in creation order, in reverse, or by
+        // a hash of their names.
+        write_files(
+            dir.path(),
+            &[
+                ("b.py", ""),
+                ("lib/z.py", ""),
+                ("c.py", ""),
+                ("lib/a.py", ""),
+                ("a.py", ""),
+            ],
+        );
+        let paths: Vec<String> = collect_parsed_code_files(dir.path())
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+        assert_eq!(paths, ["a.py", "b.py", "c.py", "lib/a.py", "lib/z.py"]);
     }
 
     #[test]
