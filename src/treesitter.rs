@@ -13,11 +13,7 @@ pub fn parse_file(source: &str, file_path: &str) -> (Vec<CodeEntity>, Vec<CodeRe
 /// The language of the source file at `file_path`, from its extension, if
 /// it is one that [`parse_file`] parses.
 pub fn language_of(file_path: &str) -> Option<LangStyle> {
-    let ext = std::path::Path::new(file_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    match ext {
+    match extension_of(file_path) {
         "rs" => Some(LangStyle::Rust),
         "py" => Some(LangStyle::Python),
         "ts" | "tsx" => Some(LangStyle::TypeScript),
@@ -27,6 +23,14 @@ pub fn language_of(file_path: &str) -> Option<LangStyle> {
         "cs" => Some(LangStyle::CSharp),
         _ => None,
     }
+}
+
+/// The extension of the file at `file_path`, or "" if it has none.
+fn extension_of(file_path: &str) -> &str {
+    std::path::Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
 }
 
 /// A language that [`parse_file`] parses.
@@ -42,11 +46,21 @@ pub enum LangStyle {
 }
 
 impl LangStyle {
-    /// The tree-sitter grammar of the language.
-    fn grammar(self) -> Language {
+    /// The tree-sitter grammar that parses the language's source file at
+    /// `file_path`.
+    ///
+    /// A `.tsx` file is TypeScript with JSX. The TypeScript grammar reads
+    /// a tag such as `<span>` as the start of a type assertion, and can
+    /// lose the definitions after it. The TSX grammar parses JSX, but has
+    /// no `<T>x` type assertions, which TypeScript does not allow in a
+    /// `.tsx` file either.
+    fn grammar(self, file_path: &str) -> Language {
         match self {
             LangStyle::Rust => tree_sitter_rust::LANGUAGE.into(),
             LangStyle::Python => tree_sitter_python::LANGUAGE.into(),
+            LangStyle::TypeScript if extension_of(file_path) == "tsx" => {
+                tree_sitter_typescript::LANGUAGE_TSX.into()
+            }
             LangStyle::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             LangStyle::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             LangStyle::Go => tree_sitter_go::LANGUAGE.into(),
@@ -64,7 +78,7 @@ fn parse_with_style(
 ) -> (Vec<CodeEntity>, Vec<CodeReference>) {
     let mut parser = Parser::new();
     parser
-        .set_language(&style.grammar())
+        .set_language(&style.grammar(file_path))
         .expect("Error loading grammar");
 
     let tree = match parser.parse(source, None) {
