@@ -1525,4 +1525,126 @@ version();
         assert!(report.conversation_texts.is_empty()); // disabled
         assert!(report.document_chunks.is_empty()); // none configured
     }
+
+    /// Referencing file and relation of each code reference to the entity
+    /// named `name`, sorted.
+    fn references_to_entity(kg: &KnowledgeGraph, name: &str) -> Vec<(String, String)> {
+        let node = kg
+            .all_nodes()
+            .find(|n| n.name == name)
+            .unwrap_or_else(|| panic!("no entity named {name}"));
+        let mut references: Vec<(String, String)> = kg
+            .references_to(node.id)
+            .into_iter()
+            .map(|r| (r.source_file, r.ref_type.relation_type().to_string()))
+            .collect();
+        references.sort();
+        references
+    }
+
+    #[test]
+    fn test_bootstrap_java_links_method_calls_and_field_access() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Widget.java"),
+            r#"
+package demo;
+
+public class Widget {
+    public int size;
+
+    public int compute() {
+        return size * 2;
+    }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("User.java"),
+            r#"
+package demo;
+
+public class User {
+    public int run() {
+        Widget w = new Widget();
+        w.size = 3;
+        int s = w.size;
+        return w.compute();
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let mut kg = KnowledgeGraph::new();
+        bootstrap_code_at(&mut kg, dir.path());
+
+        let from_user = |relation: &str| ("User.java".to_string(), relation.to_string());
+        assert_eq!(
+            references_to_entity(&kg, "Widget"),
+            [from_user("uses_type")]
+        );
+        assert_eq!(
+            references_to_entity(&kg, "Widget.size"),
+            [from_user("reads"), from_user("writes")]
+        );
+        assert_eq!(references_to_entity(&kg, "compute"), [from_user("calls")]);
+    }
+
+    #[test]
+    fn test_bootstrap_csharp_links_calls_types_and_member_access() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Widget.cs"),
+            r#"
+namespace Demo
+{
+    public class Widget
+    {
+        public int Size;
+
+        public int Compute()
+        {
+            return Size * 2;
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("User.cs"),
+            r#"
+namespace Demo
+{
+    public class User
+    {
+        public int Run(Widget x)
+        {
+            var w = new Widget();
+            x.Size = 3;
+            int s = w.Size;
+            return w.Compute();
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let mut kg = KnowledgeGraph::new();
+        bootstrap_code_at(&mut kg, dir.path());
+
+        let from_user = |relation: &str| ("User.cs".to_string(), relation.to_string());
+        assert_eq!(
+            references_to_entity(&kg, "Widget"),
+            [from_user("uses_type")]
+        );
+        assert_eq!(
+            references_to_entity(&kg, "Widget.Size"),
+            [from_user("reads"), from_user("writes")]
+        );
+        assert_eq!(references_to_entity(&kg, "Compute"), [from_user("calls")]);
+    }
 }
