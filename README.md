@@ -98,6 +98,9 @@ What the resolver handles:
 - Relative imports, also from parent directories: `from ..models import User`, `import { helper } from '../utils'`
 - Monorepo package imports: `import { TRPCError } from '@trpc/server'`
 - Rust `use` paths, module by module, also into the other crates of a Cargo workspace: `use crate::flags::defs::Flag`, `use ignore::gitignore::{Gitignore, GitignoreBuilder}`
+- Rust method calls by the types a file names: `set.is_empty()` links to `GlobSet::is_empty` only in a file that names `GlobSet`, in a `use`, a type or its own definitions, so `v.is_empty()` on a `Vec` elsewhere does not
+- Rust names from outside the project: after `use std::fmt::Debug`, `Debug` does not link to a project struct `Debug`
+- Rust privacy: a field without `pub` links only from its own module and the modules below it
 - Re-exports one level deep (A imports B, which re-exports from C)
 - TypeScript export specifiers: `export { TRPCError }`
 
@@ -211,12 +214,26 @@ and the accuracy benchmark.
   none of the definitions is in scope, no edge is created, even if only
   one of them is of a kind the reference can name. If several are in
   scope, the reference links only to one of the likeliest kind, the first
-  in path order. Java, C# and Go imports are not followed, so in those
+  in path order, except that in the files a Rust file imports, it links
+  to none. Java, C# and Go imports are not followed, so in those
   languages only the same file is in scope: in C#, a property
   `public Basket Basket { get; set; }` leaves the uses of the class
   `Basket` in other files unlinked. Rust `use` paths are followed through
   module files, but not through `#[path]` attributes, `extern crate`
   aliases or renamed dependencies.
+- **Rust method calls need a named type.** A method call links only to a
+  method of a type the file names: in a `use`, a type, a module it
+  imports with `*`, or its own definitions. A call on a value whose type
+  the file never names stays unlinked, as in
+  `ignore::types::TypesBuilder::new().negate(..)`, on a function's return
+  value or through a type alias. Types are compared by name alone, and
+  the type before `::` is not recorded: in a file that names `GlobSet`,
+  `PartialErrorBuilder::default()` links to `GlobSet::default`, and in a
+  file that names its own `Error`, `.kind()` can link to the `Error::kind`
+  of another crate. A method call also links to a trait's provided method
+  of the same name, whatever the type it is called on. `Graph::new()` and
+  `Node::new()` are both calls to `new`, so in a file that imports both
+  types, neither is linked.
 - **Project-wide matches can be wrong.** The last resolution step links
   any use of a name with a single definition in the project, of a kind
   the use can name, even where the code means a library member of the
