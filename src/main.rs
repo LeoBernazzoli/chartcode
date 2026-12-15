@@ -89,14 +89,7 @@ fn main() {
         }
         "reindex" => {
             let file_path = required(&args, 2, "chartcode reindex <file_path>");
-            let code = std::fs::read_to_string(file_path).unwrap_or_else(|e| {
-                eprintln!("Cannot read {}: {}", file_path, e);
-                exit(1);
-            });
-            let mut kg = load_kg(&kg_path);
-            kg.reindex_file(file_path, &code);
-            save_kg(&kg, &kg_path);
-            eprintln!("Reindexed: {}", file_path);
+            cmd_reindex(&kg_path, Path::new(file_path));
         }
         "reconcile" => {
             let mut input_json = String::new();
@@ -219,7 +212,7 @@ Setup:
   init                           Index the project, write .claude/rules/ and the fast index
   sync-rules [--project-dir P]   Regenerate .claude/rules/ from the graph
   bootstrap [--config path]      Index the project without generating rules
-  reindex <file_path>            Re-parse a single file with tree-sitter
+  reindex <file_path>            Index one edited file again (PostToolUse hook)
 
 Impact analysis:
   impact <entity> [--depth N]    Show all references + breaking changes
@@ -283,6 +276,37 @@ fn cmd_init(kg_path: &Path) {
     eprintln!("  Built fast index: {} entries", index.lines().count());
 
     eprintln!("Open Claude Code and start working. The knowledge graph is active.");
+}
+
+/// `reindex`: index one edited file again. The PostToolUse hook runs it
+/// after every Edit/Write, also in projects without a graph and on files
+/// that `init` does not index, so those are skipped without an error.
+fn cmd_reindex(kg_path: &Path, path: &Path) {
+    if !kg_path.exists() {
+        eprintln!(
+            "No graph at {}, nothing to update. Run `chartcode init` first.",
+            kg_path.display()
+        );
+        return;
+    }
+    let project_dir = current_dir();
+    if !project_dir.join(path).is_file() {
+        eprintln!("No such file: {}", path.display());
+        exit(1);
+    }
+    let Some(file) = chartcode::bootstrap::indexed_source_path(&project_dir, path) else {
+        eprintln!("Not indexed, skipped: {}", path.display());
+        return;
+    };
+    let code = std::fs::read_to_string(project_dir.join(&file)).unwrap_or_else(|e| {
+        eprintln!("Cannot read {}: {}", file, e);
+        exit(1);
+    });
+
+    let mut kg = load_kg(kg_path);
+    let entities = chartcode::bootstrap::reindex_file(&mut kg, &project_dir, &file, &code);
+    save_kg(&kg, kg_path);
+    eprintln!("Reindexed {}: {} entities", file, entities);
 }
 
 /// `quick-impact`: impact check from the prebuilt index, without loading the graph.

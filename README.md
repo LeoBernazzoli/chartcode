@@ -68,6 +68,12 @@ flowchart LR
    named in the replaced text and adds a short report to Claude's context,
    in about 10 ms on the tRPC graph. It stays silent when nothing else
    depends on the edit.
+4. **Re-index after edits.** After every Edit/Write call, the PostToolUse
+   hook runs `chartcode reindex` on the file, in about 30 ms on the tRPC
+   graph. The file's definitions and references are replaced, and its
+   references are resolved the same way `init` resolves them. Definitions
+   that are still there keep the references other files make to them, and
+   the decisions linked to them.
 
 The same graph stores decisions and error resolutions (`/chartcode:decide`,
 `chartcode reconcile`). Re-running `chartcode init` rebuilds the code
@@ -173,7 +179,8 @@ cargo test
 The suite covers:
 
 - the tree-sitter extractors for each language;
-- the graph, reference resolution, impact reports and rule generation;
+- the graph, reference resolution, re-indexing after edits, impact reports
+  and rule generation;
 - end-to-end CLI runs on a temporary project;
 - a check that every `chartcode` command the plugin runs exists.
 
@@ -199,9 +206,13 @@ and the accuracy benchmark.
   definition, not on which lines.
 - **In Rust, Go and TypeScript, a type's own file counts as a use of it**,
   because the type's name appears in its definition.
-- **Edits during a session.** After each edit, the PostToolUse hook
-  re-parses the file only if it is Rust, and does not re-resolve
-  references. Run `chartcode init` again after larger changes.
+- **Edits during a session.** After an edit, the PostToolUse hook indexes
+  the edited file again, but does not resolve the references of other
+  files again. If an edit adds a definition, or changes which definition a
+  name resolves to, the files that already use the name are updated only
+  when they are edited too, or when `chartcode init` runs again. Changes
+  made outside Claude's Edit and Write tools, such as deleting files or
+  switching branches, also need `chartcode init`.
 - **Large projects.** The project map lists every file, and Claude loads it
   in every session.
 - **Small benchmark.** It has seven cases, none in JavaScript or C#.

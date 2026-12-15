@@ -1,7 +1,7 @@
 use crate::model::*;
 use crate::resolver::EntityResolver;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -237,15 +237,7 @@ impl KnowledgeGraph {
     /// Remove a node and its associated edges.
     pub fn remove_node(&mut self, id: NodeId) {
         if let Some(node) = self.nodes.remove(&id) {
-            // Remove from name index
-            let norm = node.normalized_name();
-            if let Some(ids) = self.index_by_name.get_mut(&norm) {
-                ids.retain(|&nid| nid != id);
-            }
-            // Remove from type index
-            if let Some(ids) = self.index_by_type.get_mut(&node.node_type) {
-                ids.retain(|&nid| nid != id);
-            }
+            self.unindex_node(&node);
             // Remove edges referencing this node
             let old_len = self.edges.len();
             self.edges.retain(|e| e.from != id && e.to != id);
@@ -254,6 +246,19 @@ impl KnowledgeGraph {
             }
             // Remove from adjacency
             self.adjacency.remove(&id);
+        }
+    }
+
+    /// Remove a removed node from the name (and alias) and type indexes.
+    fn unindex_node(&mut self, node: &Node) {
+        let aliases = node.aliases.iter().map(|alias| alias.trim().to_lowercase());
+        for name in std::iter::once(node.normalized_name()).chain(aliases) {
+            if let Some(ids) = self.index_by_name.get_mut(&name) {
+                ids.retain(|&id| id != node.id);
+            }
+        }
+        if let Some(ids) = self.index_by_type.get_mut(&node.node_type) {
+            ids.retain(|&id| id != node.id);
         }
     }
 
@@ -330,21 +335,78 @@ impl KnowledgeGraph {
         result
     }
 
-    /// Replace the definitions of one file with a fresh tree-sitter parse.
+    /// Replace the code nodes extracted from `file` with `nodes`, keeping
+    /// the ones that are still there. [`crate::bootstrap::reindex_file`]
+    /// uses this to index a file again after an edit.
     ///
-    /// Used by `chartcode reindex` after an edit. Only the Rust grammar is
-    /// used and no references are re-resolved; `chartcode init` rebuilds
-    /// the full graph.
-    pub fn reindex_file(&mut self, file_path: &str, source_code: &str) {
-        self.remove_file_entities(file_path);
-        let entities = crate::treesitter::parse_rust_code(source_code, file_path);
-        self.add_code_entities(file_path, entities);
+    /// Old and new nodes are matched by name and type, in order. A matched
+    /// node keeps its id and its edges, so references to it from other
+    /// files and links from recorded facts stay; it takes the new
+    /// definition text. Old nodes left unmatched are removed with their
+    /// edges. The file's own reference edges (code-analysis edges recorded
+    /// for `file`) are removed too, for the caller to add again.
+    ///
+    /// Returns the id of each of `nodes`, or `None` for one the ontology
+    /// rejects.
+    pub fn replace_file_nodes(&mut self, file: &str, nodes: Vec<Node>) -> Vec<Option<NodeId>> {
+        let from_file =
+            |source: &Source| matches!(source, Source::CodeAnalysis { file: f } if f == file);
+
+        // Oldest first, so that the first of several same-named nodes, the
+        // one recorded facts are linked to, stays the first.
+        let mut old_ids: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|node| from_file(&node.source))
+            .map(|node| node.id)
+            .collect();
+        old_ids.sort_unstable();
+        let mut old: HashMap<(String, String), VecDeque<NodeId>> = HashMap::new();
+        for id in old_ids {
+            let node = &self.nodes[&id];
+            old.entry((node.name.clone(), node.node_type.clone()))
+                .or_default()
+                .push_back(id);
+        }
+
+        let ids = nodes
+            .into_iter()
+            .map(|node| {
+                let key = (node.name.clone(), node.node_type.clone());
+                match old.get_mut(&key).and_then(VecDeque::pop_front) {
+                    Some(id) => {
+                        if let Some(kept) = self.nodes.get_mut(&id) {
+                            kept.definition = node.definition;
+                        }
+                        Some(id)
+                    }
+                    None => self.add_node(node).ok(),
+                }
+            })
+            .collect();
+
+        let removed: HashSet<NodeId> = old.into_values().flatten().collect();
+        for id in &removed {
+            if let Some(node) = self.nodes.remove(id) {
+                self.unindex_node(&node);
+            }
+        }
+        let edge_count = self.edges.len();
+        self.edges.retain(|edge| {
+            !removed.contains(&edge.from) && !removed.contains(&edge.to) && !from_file(&edge.source)
+        });
+        if self.edges.len() != edge_count {
+            self.rebuild_adjacency();
+        }
+        ids
     }
 
-    /// Like [`KnowledgeGraph::reindex_file`], but also replaces the file's
-    /// outgoing reference edges. References are resolved by name against
-    /// the whole graph, without the import-aware resolution of
-    /// [`crate::bootstrap`], which makes this handy for small graphs.
+    /// Replace the Rust definitions and outgoing reference edges of one
+    /// file, resolving references by name against the whole graph.
+    ///
+    /// Unlike [`crate::bootstrap::reindex_file`], which `chartcode reindex`
+    /// uses, it handles only Rust and has no import-aware resolution; it is
+    /// handy for building small graphs.
     pub fn reindex_file_with_references(&mut self, file_path: &str, source_code: &str) {
         self.remove_file_entities(file_path);
         self.edges
@@ -1467,40 +1529,103 @@ mod tests {
         assert_eq!(ai.confidence, 0.95);
     }
 
-    #[test]
-    fn test_reindex_file() {
-        let mut kg = KnowledgeGraph::new();
-
-        // Initial index
-        kg.reindex_file("src/test.rs", "fn old_function() -> bool { true }");
-        assert!(kg.lookup("old_function").is_some());
-
-        // Reindex with new code — old entities should be gone
-        kg.reindex_file(
-            "src/test.rs",
-            "fn new_function() -> String { String::new() }",
-        );
-        assert!(kg.lookup("old_function").is_none());
-        assert!(kg.lookup("new_function").is_some());
+    fn code_node(name: &str, node_type: &str, file: &str, definition: &str) -> Node {
+        let source = Source::CodeAnalysis { file: file.into() };
+        Node::new(
+            0,
+            name.into(),
+            node_type.into(),
+            definition.into(),
+            1.0,
+            source,
+        )
     }
 
     #[test]
-    fn test_reindex_doesnt_affect_other_files() {
+    fn test_replace_file_nodes_keeps_what_is_still_there() {
+        let code = |path: &str| Source::CodeAnalysis { file: path.into() };
         let mut kg = KnowledgeGraph::new();
+        let mut add = |node: Node| kg.add_node(node).unwrap();
+        let user = add(code_node("User", "Struct", "a.py", "class User:"));
+        let make_user = add(code_node(
+            "make_user",
+            "Function",
+            "a.py",
+            "def make_user():",
+        ));
+        let file_a = add(code_node("a.py", "File", "a.py", ""));
+        let helper = add(code_node("helper", "Function", "b.py", "def helper():"));
+        let file_b = add(code_node("b.py", "File", "b.py", ""));
+        let decision = add(Node::new(
+            0,
+            "Hash passwords".into(),
+            "Decision".into(),
+            String::new(),
+            1.0,
+            Source::Conversation,
+        ));
+        for (from, to, relation, source) in [
+            (file_b, user, "uses_type", code("b.py")),
+            (file_b, make_user, "calls", code("b.py")),
+            (file_a, helper, "calls", code("a.py")),
+            (decision, user, "affects", Source::Conversation),
+            (decision, make_user, "affects", Source::Conversation),
+        ] {
+            kg.add_edge(Edge::new(0, from, to, relation.into(), 1.0, source))
+                .unwrap();
+        }
 
-        kg.reindex_file("src/a.rs", "fn alpha() {}");
-        kg.reindex_file("src/b.rs", "fn bravo() {}");
-        assert!(kg.lookup("alpha").is_some());
-        assert!(kg.lookup("bravo").is_some());
+        // `make_user` is renamed to `create_user`; `User` changes.
+        let ids = kg.replace_file_nodes(
+            "a.py",
+            vec![
+                code_node("User", "Struct", "a.py", "class User(Base):"),
+                code_node("create_user", "Function", "a.py", "def create_user():"),
+                code_node("a.py", "File", "a.py", ""),
+            ],
+        );
 
-        // Reindex only a.rs with completely different function
-        kg.reindex_file("src/a.rs", "fn charlie() {}");
-        assert!(kg.lookup("charlie").is_some());
-        assert!(kg.lookup("bravo").is_some()); // untouched
+        assert_eq!(ids[0], Some(user));
+        assert_eq!(ids[2], Some(file_a));
+        let create_user = ids[1].unwrap();
+        assert!(![user, make_user, file_a, helper, file_b, decision].contains(&create_user));
+        assert_eq!(kg.get_node(user).unwrap().definition, "class User(Base):");
+        assert!(kg.get_node(make_user).is_none());
+        assert!(kg.index_by_name["make_user"].is_empty());
+        assert_eq!(kg.lookup("create_user").unwrap().id, create_user);
+        assert!(kg.get_node(helper).is_some());
 
-        // alpha should be gone from nodes (even if stale index entry remains)
-        let alpha_exists = kg.all_nodes().any(|n| n.name == "alpha");
-        assert!(!alpha_exists);
+        // b.py's reference to User and the decision about it stay. The
+        // edges to make_user go, and so does a.py's own reference edge.
+        let edges: Vec<(NodeId, NodeId)> = kg.edges.iter().map(|e| (e.from, e.to)).collect();
+        assert_eq!(edges, [(file_b, user), (decision, user)]);
+        assert_eq!(kg.inbound_reference_count(user), 2);
+        assert_eq!(kg.inbound_reference_count(helper), 0);
+    }
+
+    #[test]
+    fn test_replace_file_nodes_matches_repeated_names_in_order() {
+        let mut kg = KnowledgeGraph::new();
+        let first = kg
+            .add_node(code_node("get", "Method", "A.java", "get(int)"))
+            .unwrap();
+        let second = kg
+            .add_node(code_node("get", "Method", "A.java", "get(String)"))
+            .unwrap();
+        let other_file = kg
+            .add_node(code_node("get", "Method", "B.java", "get()"))
+            .unwrap();
+
+        let ids = kg.replace_file_nodes(
+            "A.java",
+            ["get(int)", "get(String)", "get(long)"]
+                .map(|signature| code_node("get", "Method", "A.java", signature))
+                .to_vec(),
+        );
+
+        assert_eq!(ids[..2], [Some(first), Some(second)]);
+        assert!(ids[2].is_some_and(|id| id != other_file));
+        assert_eq!(kg.nodes_by_type("Method").len(), 4);
     }
 
     // ── Reference edge tests ─────────────────────────
