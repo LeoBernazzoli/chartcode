@@ -60,7 +60,9 @@ flowchart LR
    once there. Anything still ambiguous stays unlinked rather than guessed.
    An import that several files could satisfy, such as two `utils.py`,
    goes to the one nearest the importing file, and files are read in name
-   order, so indexing the same commit twice gives the same graph.
+   order, so indexing the same commit twice gives the same graph. A Python
+   import of a standard-library module, such as `import logging`, does not
+   go to a project file like `utils/logging.py`.
    Indexing tRPC (940 files) takes about half a second on an Apple M6.
 2. **Rules.** `init` also writes `.claude/rules/`: a project map and the
    recorded decisions, which load in every session, and a rule for each

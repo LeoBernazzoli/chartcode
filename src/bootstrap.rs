@@ -339,7 +339,7 @@ impl Project {
             if let Some(package_file) = self.packages.get(&module_name) {
                 imported_files.insert(package_file.clone());
             }
-            if let Some(resolved) = resolve_import_to_file(&module_name, file, &self.files) {
+            if let Some(resolved) = resolve_import(&module_name, file, &self.files) {
                 imported_files.extend(imported_submodules(imp, &resolved, &self.files));
                 imported_files.insert(resolved);
             }
@@ -596,7 +596,7 @@ fn wildcard_import_targets(
     let Some(source_file) = package_map
         .get(&module_name)
         .cloned()
-        .or_else(|| resolve_import_to_file(&module_name, file, all_files))
+        .or_else(|| resolve_import(&module_name, file, all_files))
     else {
         return Vec::new();
     };
@@ -872,6 +872,58 @@ fn js_module_source(import_text: &str) -> Option<String> {
         .strip_prefix(quote)?
         .strip_suffix(quote)
         .map(String::from)
+}
+
+/// The top-level modules of the Python standard library: the public names
+/// in `sys.stdlib_module_names` of Python 3.12, `__future__`, the modules
+/// that 3.12 removed and those that 3.14 added.
+const PYTHON_STANDARD_LIBRARY: &str = "
+    __future__ abc aifc annotationlib antigravity argparse array ast asynchat asyncio
+    asyncore atexit audioop base64 bdb binascii bisect builtins bz2 calendar cgi cgitb chunk
+    cmath cmd code codecs codeop collections colorsys compileall compression concurrent
+    configparser contextlib contextvars copy copyreg cProfile crypt csv ctypes curses
+    dataclasses datetime dbm decimal difflib dis distutils doctest email encodings ensurepip
+    enum errno faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools gc
+    genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html http
+    idlelib imaplib imghdr imp importlib inspect io ipaddress itertools json keyword lib2to3
+    linecache locale logging lzma mailbox mailcap marshal math mimetypes mmap modulefinder
+    msilib msvcrt multiprocessing netrc nis nntplib nt ntpath nturl2path numbers opcode
+    operator optparse os ossaudiodev pathlib pdb pickle pickletools pipes pkgutil platform
+    plistlib poplib posix posixpath pprint profile pstats pty pwd py_compile pyclbr pydoc
+    pydoc_data pyexpat queue quopri random re readline reprlib resource rlcompleter runpy
+    sched secrets select selectors shelve shlex shutil signal site smtpd smtplib sndhdr
+    socket socketserver spwd sqlite3 sre_compile sre_constants sre_parse ssl stat statistics
+    string stringprep struct subprocess sunau symtable sys sysconfig syslog tabnanny tarfile
+    telnetlib tempfile termios textwrap this threading time timeit tkinter token tokenize
+    tomllib trace traceback tracemalloc tty turtle turtledemo types typing unicodedata
+    unittest urllib uu uuid venv warnings wave weakref webbrowser winreg winsound wsgiref
+    xdrlib xml xmlrpc zipapp zipfile zipimport zlib zoneinfo
+";
+
+/// The project file that an import of `module_name` in `file` loads: the
+/// one [`resolve_import_to_file`] finds, unless the file is Python and the
+/// module belongs to the standard library.
+///
+/// `import logging` loads the standard library's `logging`, not a
+/// project's `app/utils/logging.py`, which Python imports as
+/// `app.utils.logging`. Taking that file would put its definitions in
+/// scope for every reference of the importing file: a call to
+/// `"{}".format(x)` would link to its `Formatter.format`. Only a module
+/// at the project root comes before the standard library, as it does on
+/// `sys.path` when Python runs from there.
+fn resolve_import(module_name: &str, file: &str, all_files: &HashSet<String>) -> Option<String> {
+    let top_level_module = module_name.split('.').next().unwrap_or_default();
+    let is_standard_library = file.ends_with(".py")
+        && PYTHON_STANDARD_LIBRARY
+            .split_whitespace()
+            .any(|module| module == top_level_module);
+    if !is_standard_library {
+        return resolve_import_to_file(module_name, file, all_files);
+    }
+    let path = module_name.replace('.', "/");
+    [format!("{path}.py"), format!("{path}/__init__.py")]
+        .into_iter()
+        .find(|root_module| all_files.contains(root_module))
 }
 
 /// Resolve a module name to a file path.
@@ -1160,6 +1212,42 @@ mod tests {
         assert_eq!(
             resolve(".sub.models", "app/main.py").as_deref(),
             Some("app/sub/models.py")
+        );
+    }
+
+    #[test]
+    fn test_resolve_import_leaves_out_the_python_standard_library() {
+        let files = file_set(&[
+            "app/main.py",
+            "app/types.py",
+            "app/utils/logging.py",
+            "json/__init__.py",
+            "src/types.rs",
+        ]);
+        let resolve = |module: &str, from: &str| resolve_import(module, from, &files);
+        // Python takes these from its standard library, not from a project
+        // file of the same name, next to the importing file or elsewhere.
+        assert_eq!(resolve("types", "app/main.py"), None);
+        assert_eq!(resolve("logging", "app/main.py"), None);
+        assert_eq!(resolve("logging.handlers", "app/main.py"), None);
+        // A module at the project root comes first.
+        assert_eq!(
+            resolve("json", "app/main.py").as_deref(),
+            Some("json/__init__.py")
+        );
+        // Relative and qualified imports name the project's modules, and
+        // other languages have no such list.
+        assert_eq!(
+            resolve(".types", "app/main.py").as_deref(),
+            Some("app/types.py")
+        );
+        assert_eq!(
+            resolve("app.utils.logging", "app/main.py").as_deref(),
+            Some("app/utils/logging.py")
+        );
+        assert_eq!(
+            resolve("types", "src/main.rs").as_deref(),
+            Some("src/types.rs")
         );
     }
 
@@ -1458,6 +1546,41 @@ class OwnerController {
         assert!(uses(routes, "slugify", "app/core/utils.py"));
         assert!(!uses(routes, "slugify", "lib/utils.py"));
         assert!(!uses(routes, "slugify", "app/string_utils.py"));
+    }
+
+    #[test]
+    fn test_bootstrap_does_not_link_python_standard_library_imports_to_project_modules() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "app/utils/logging.py",
+                    "class Formatter:\n    def format(self, record):\n        return ''\n",
+                ),
+                // A second `format`, so that only an import can pick one.
+                (
+                    "app/templates.py",
+                    "class Template:\n    def format(self, **values):\n        return ''\n",
+                ),
+                (
+                    "app/report.py",
+                    "import logging\n\n\ndef title(name):\n    return '{}'.format(name)\n",
+                ),
+                (
+                    "app/main.py",
+                    "from app.utils.logging import Formatter\n\nFormatter().format(None)\n",
+                ),
+            ],
+        );
+
+        // `import logging` loads the standard library's `logging`, so the
+        // `format` of report.py is not the project's.
+        let kg = indexed_from_scratch(dir.path());
+        assert_eq!(
+            referencing_files(&kg, "format", "app/utils/logging.py"),
+            ["app/main.py"]
+        );
     }
 
     const MODELS_PY: &str = "\
