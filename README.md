@@ -54,9 +54,10 @@ flowchart LR
    reads and writes, type uses, keyword arguments, imports) become edges
    from the file that contains them. Each reference is resolved in the
    closest scope that defines the name: the same file, then the files it
-   imports (including monorepo package names and one level of re-exports),
-   then the whole project, but only if the name is defined exactly once
-   there. Anything still ambiguous stays unlinked rather than guessed.
+   imports (in Python, TypeScript, JavaScript and Rust, including monorepo
+   package names and one level of re-exports), then the whole project, but
+   only if the name has at least four characters and is defined exactly
+   once there. Anything still ambiguous stays unlinked rather than guessed.
    Indexing tRPC (940 files) takes about half a second on an Apple M6.
 2. **Rules.** `init` also writes `.claude/rules/`: a project map and the
    recorded decisions, which load in every session, and a rule for each
@@ -184,14 +185,18 @@ and the accuracy benchmark.
 
 - **Static, name-based resolution.** There is no type inference.
   Calls through traits, interfaces or dynamic dispatch, reflection, macros
-  and generated code can be missed. Rust paths such as `Edge::new()` do not
-  count as uses of `Edge`. If several files define a name and none of them
-  is in scope, no edge is created.
+  and generated code can be missed. Rust paths such as `Edge::new()` and
+  Java or C# static calls such as `Widget.create()` do not count as uses
+  of `Edge` or `Widget`. If several files define a name and none of them
+  is in scope, no edge is created. Java, C# and Go imports are not
+  followed, so in those languages only the same file is in scope.
+- **Project-wide matches can be wrong.** The last resolution step links
+  any use of a name with a single definition in the project, even where
+  the code means a library member of the same name. In spring-petclinic,
+  Testcontainers' `DockerImageName.parse(...)` links to
+  `PetTypeFormatter.parse`.
 - **File-level answers.** The graph records which files reference a
   definition, not on which lines.
-- **Java and C# are only partly covered.** In Java, only type uses become
-  edges, not method calls or field access. In C#, definitions are indexed
-  but no references are linked.
 - **In Rust, Go and TypeScript, a type's own file counts as a use of it**,
   because the type's name appears in its definition.
 - **Edits during a session.** After each edit, the PostToolUse hook
