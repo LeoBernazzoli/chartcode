@@ -1125,10 +1125,10 @@ fn add_package_entry_points(
         .chain(manifest.get("main").and_then(|m| m.as_str()))
         .chain(["src/index"])
         .find_map(source_file);
-    let Some(main_file) = main_file else {
-        return;
-    };
-    entry_points.insert(name.to_string(), main_file);
+    // A package can have subpaths only, such as `@trpc/upgrade`.
+    if let Some(main_file) = main_file {
+        entry_points.insert(name.to_string(), main_file);
+    }
 
     for (subpath, entry) in subpaths.into_iter().flatten() {
         if subpath == "." || subpath == "./package.json" {
@@ -2231,6 +2231,27 @@ mod tests {
                 "{manifest}"
             );
         }
+    }
+
+    #[test]
+    fn test_package_entry_points_include_subpaths_without_a_main_entry() {
+        // As tRPC's `@trpc/upgrade` declares them: no `.`, no `main` and no
+        // `src/index`.
+        let files = file_set(&["packages/upgrade/src/transforms/provider.ts"]);
+        let manifest = r#"{
+            "name": "@trpc/upgrade",
+            "main": null,
+            "exports": {
+                "./transforms/provider": {"require": "./dist/transforms/provider.cjs"}
+            }
+        }"#;
+        assert_eq!(
+            entry_points_of(manifest, "packages/upgrade", &files),
+            [(
+                "@trpc/upgrade/transforms/provider".to_string(),
+                "packages/upgrade/src/transforms/provider.ts".to_string()
+            )]
+        );
     }
 
     #[test]
