@@ -60,7 +60,9 @@ flowchart LR
    Python, TypeScript, JavaScript and Rust, including monorepo package
    names and one level of re-exports), then the whole project, but only if
    the name has at least four characters and is defined exactly once
-   there. Within a scope, the likeliest kind wins: `response.json()` names
+   there, and for a member access such as `user.save()` only if the
+   receiver or the file names the member's type. Within a scope, the
+   likeliest kind wins: `response.json()` names
    a method `json` rather than an attribute `json`. Anything still
    ambiguous stays unlinked rather than guessed. An import that several
    files could satisfy, such as two `utils.py`, goes to the one nearest
@@ -94,6 +96,7 @@ What the resolver handles:
 - Cross-file field access: `user.password_hash` in `auth.py` is a read of `User.password_hash` in `models.py`
 - Keyword-argument writes: `User(password_hash=...)`
 - Kinds of definition: Spring's `view().name(...)` is not a call of a field `name`, and in `public Basket Basket { get; set; }` the type `Basket` is not the property
+- Library members named like a project's, where nothing names the project's type: in setuptools, `"{}".format(...)` does not link to `TarFile.format`, nor `os.path.basename(...)` to `install_egg_info.basename`
 - Named and wildcard imports: `from models import User`, `from ._exceptions import *`
 - Submodules imported from a package, only from its directory: `from app import views` loads `app/views.py`, and so does `from . import views` in `app/`, also without an `__init__.py`
 - Relative imports, also from parent directories: `from ..models import User`, `import { helper } from '../utils'`
@@ -218,11 +221,19 @@ and the accuracy benchmark.
   `Basket` in other files unlinked. Rust paths into another crate of a
   workspace, such as `use ignore::gitignore::Gitignore`, are not followed
   either.
-- **Project-wide matches can be wrong.** The last resolution step links
-  any use of a name with a single definition in the project, of a kind
-  the use can name, even where the code means a library member of the
-  same name. In spring-petclinic, Testcontainers'
-  `DockerImageName.parse(...)` links to the method `PetTypeFormatter.parse`.
+- **Project-wide matches can be wrong, or missing.** The last resolution
+  step links a use of a name with a single definition in the project, of
+  a kind the use can name, even where the code means a library's
+  definition of the same name. A member access links there to a field or
+  method only if its receiver or its file names the member's type, and
+  types are matched by name: in ripgrep, `.clone()` in globset's
+  `glob.rs`, which names globset's own `Error`, links to the method
+  `clone` of ignore's `Error`. A member access stays unlinked there if
+  the file does not name the type that defines the member: in
+  spring-petclinic, `owner.getLastName()` in `OwnerController.java` does
+  not link to `Person.getLastName`, which `Owner` inherits. C# extension
+  methods are not linked there either. This matters most in Java, C# and
+  Go, whose imports are not followed.
 - **Kinds follow the syntax.** In Java and C#, a call links only to a
   method, so a C# call through a delegate property is not linked. In
   TypeScript and JavaScript, a member access does not link to a `const`,
