@@ -4,56 +4,34 @@ use tree_sitter::{Language, Parser};
 /// Detect language from file extension and parse accordingly.
 /// Returns (entities, references). Works for Rust, Python, TypeScript, JavaScript, Go, Java, C#.
 pub fn parse_file(source: &str, file_path: &str) -> (Vec<CodeEntity>, Vec<CodeReference>) {
-    let ext = std::path::Path::new(file_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-
-    let lang_config = match ext {
-        "rs" => Some(LangConfig {
-            language: tree_sitter_rust::LANGUAGE.into(),
-            style: LangStyle::Rust,
-        }),
-        "py" => Some(LangConfig {
-            language: tree_sitter_python::LANGUAGE.into(),
-            style: LangStyle::Python,
-        }),
-        "ts" | "tsx" => Some(LangConfig {
-            language: tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            style: LangStyle::TypeScript,
-        }),
-        "js" | "jsx" => Some(LangConfig {
-            language: tree_sitter_javascript::LANGUAGE.into(),
-            style: LangStyle::JavaScript,
-        }),
-        "go" => Some(LangConfig {
-            language: tree_sitter_go::LANGUAGE.into(),
-            style: LangStyle::Go,
-        }),
-        "java" => Some(LangConfig {
-            language: tree_sitter_java::LANGUAGE.into(),
-            style: LangStyle::Java,
-        }),
-        "cs" => Some(LangConfig {
-            language: tree_sitter_c_sharp::LANGUAGE.into(),
-            style: LangStyle::CSharp,
-        }),
-        _ => None,
-    };
-
-    match lang_config {
-        Some(config) => parse_with_config(source, file_path, &config),
+    match language_of(file_path) {
+        Some(style) => parse_with_style(source, file_path, style),
         None => (Vec::new(), Vec::new()),
     }
 }
 
-struct LangConfig {
-    language: Language,
-    style: LangStyle,
+/// The language of the source file at `file_path`, from its extension, if
+/// it is one that [`parse_file`] parses.
+pub fn language_of(file_path: &str) -> Option<LangStyle> {
+    let ext = std::path::Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    match ext {
+        "rs" => Some(LangStyle::Rust),
+        "py" => Some(LangStyle::Python),
+        "ts" | "tsx" => Some(LangStyle::TypeScript),
+        "js" | "jsx" => Some(LangStyle::JavaScript),
+        "go" => Some(LangStyle::Go),
+        "java" => Some(LangStyle::Java),
+        "cs" => Some(LangStyle::CSharp),
+        _ => None,
+    }
 }
 
-#[derive(Clone, Copy)]
-enum LangStyle {
+/// A language that [`parse_file`] parses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LangStyle {
     Rust,
     Python,
     TypeScript,
@@ -63,15 +41,30 @@ enum LangStyle {
     CSharp,
 }
 
-/// Generic parser that uses tree-sitter with a language config.
-fn parse_with_config(
+impl LangStyle {
+    /// The tree-sitter grammar of the language.
+    fn grammar(self) -> Language {
+        match self {
+            LangStyle::Rust => tree_sitter_rust::LANGUAGE.into(),
+            LangStyle::Python => tree_sitter_python::LANGUAGE.into(),
+            LangStyle::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            LangStyle::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+            LangStyle::Go => tree_sitter_go::LANGUAGE.into(),
+            LangStyle::Java => tree_sitter_java::LANGUAGE.into(),
+            LangStyle::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+        }
+    }
+}
+
+/// Parse `source` as `style` source code.
+fn parse_with_style(
     source: &str,
     file_path: &str,
-    config: &LangConfig,
+    style: LangStyle,
 ) -> (Vec<CodeEntity>, Vec<CodeReference>) {
     let mut parser = Parser::new();
     parser
-        .set_language(&config.language)
+        .set_language(&style.grammar())
         .expect("Error loading grammar");
 
     let tree = match parser.parse(source, None) {
@@ -90,7 +83,7 @@ fn parse_with_config(
         file_path,
         &mut entities,
         &mut references,
-        config.style,
+        style,
         None,
     );
 
@@ -178,10 +171,18 @@ fn is_class_like(kind: &str, style: LangStyle) -> bool {
                 || kind == "interface_declaration"
                 || kind == "enum_declaration"
         }
-        LangStyle::Java | LangStyle::CSharp => {
+        LangStyle::Java => {
             kind == "class_declaration"
                 || kind == "interface_declaration"
                 || kind == "enum_declaration"
+                || kind == "record_declaration"
+        }
+        LangStyle::CSharp => {
+            kind == "class_declaration"
+                || kind == "interface_declaration"
+                || kind == "enum_declaration"
+                || kind == "record_declaration"
+                || kind == "struct_declaration"
         }
         LangStyle::Go => kind == "type_declaration",
         LangStyle::Rust => false,
@@ -312,7 +313,7 @@ fn extract_entity_universal(
         },
         LangStyle::Java => match kind {
             "method_declaration" => ("Method", true),
-            "class_declaration" => ("Struct", true),
+            "class_declaration" | "record_declaration" => ("Struct", true),
             "interface_declaration" => ("Trait", true),
             "enum_declaration" => ("Enum", true),
             "import_declaration" => ("Import", true),
@@ -321,7 +322,8 @@ fn extract_entity_universal(
         },
         LangStyle::CSharp => match kind {
             "method_declaration" => ("Method", true),
-            "class_declaration" => ("Struct", true),
+            // `record` covers `record class` and `record struct` too.
+            "class_declaration" | "record_declaration" | "struct_declaration" => ("Struct", true),
             "interface_declaration" => ("Trait", true),
             "enum_declaration" => ("Enum", true),
             "using_directive" => ("Import", true),
@@ -1396,6 +1398,81 @@ impl RefType {
             "writes" => RefType::WritesField,
             "uses_type" => RefType::UsesType,
             _ => RefType::Calls,
+        }
+    }
+
+    /// The kinds of definition ([`CodeEntity::entity_type`]) that a
+    /// reference of this kind, in a `language` source file, can name, the
+    /// most likely first. A reference links only to a definition of one of
+    /// these kinds: a call does not link to a field, nor a type use to a
+    /// property that is named after its type.
+    ///
+    /// Each list follows from the syntax that the extractors in this file
+    /// record as this kind of reference in the language.
+    pub fn target_kinds(&self, language: LangStyle) -> &'static [&'static str] {
+        use LangStyle::*;
+        use RefType::*;
+        match (language, self) {
+            // `f()`, `Type::f()`, and `Pair(a, b)` for a tuple struct.
+            (Rust, Calls) => &["Function", "Method", "Struct"],
+            // Methods with a default body in a trait are indexed as functions.
+            (Rust, MethodCall) => &["Method", "Function"],
+            (Rust, ReadsField | WritesField) => &["Field"],
+            (Rust, UsesType) => &["Struct", "Enum", "Trait"],
+
+            // Every Go type is indexed as a `Struct`, and `T(x)` converts to
+            // one. `pkg.F()` and `pkg.T(x)` are recorded as method calls.
+            (Go, Calls) => &["Function", "Struct"],
+            (Go, MethodCall) => &["Method", "Function", "Struct"],
+            // Method and function values: `h.ServeHTTP`, `pkg.F`.
+            (Go, ReadsField) => &["Field", "Const", "Method", "Function"],
+            (Go, WritesField) => &["Field"],
+            (Go, UsesType) => &["Struct"],
+
+            // Methods and fields are apart: a call names a method. C# can
+            // also invoke a delegate stored in a field or property, but that
+            // is rare, while library calls named like a project property
+            // (`Task.Delay` and a `Delay` property) are common.
+            (Java | CSharp, Calls | MethodCall) => &["Method"],
+            // A qualifier can name a nested type: `Processor.Arch.BIT_32`.
+            (Java, ReadsField) => &["Field", "Enum", "Struct", "Trait"],
+            // C# also names methods in `nameof(Type.Method)` and method groups.
+            (CSharp, ReadsField) => &["Field", "Enum", "Struct", "Trait", "Method"],
+            (Java | CSharp, WritesField) => &["Field"],
+            (Java | CSharp, UsesType) => &["Struct", "Trait", "Enum"],
+
+            // An unqualified call names a function, a class (to construct
+            // it) or a callable module-level value. Class attributes and
+            // methods are reached through an object: `self.save()`.
+            (Python, Calls) => &["Function", "Struct", "Const"],
+            // `obj.method()`, `module.f()`, `module.Class()`, and callable
+            // attributes: `self.handler()`.
+            (Python, MethodCall) => &["Method", "Function", "Struct", "Field", "Const"],
+            // A property is a method.
+            (Python, ReadsField) => &["Field", "Method", "Const", "Struct", "Function"],
+            // Attributes, keyword arguments (`User(password_hash=...)`) and
+            // properties.
+            (Python, WritesField) => &["Field", "Method", "Const"],
+            // Imported names (`from fastapi import Depends`) and base classes.
+            (Python, UsesType) => &["Struct", "Function", "Const"],
+
+            // `const f = () => ...` is called like a function.
+            (TypeScript | JavaScript, Calls) => &["Function", "Const"],
+            // Function-typed properties (`opts.onError()`) and members of a
+            // namespace import (`ns.f()`). Not constants: the `const`s
+            // declared inside functions are indexed too, and member names
+            // such as `z.object()` would match them.
+            (TypeScript | JavaScript, MethodCall) => &["Method", "Function", "Field"],
+            // Getters, and members used as values.
+            (TypeScript | JavaScript, ReadsField) => {
+                &["Field", "Method", "Function", "Enum", "Struct"]
+            }
+            // Setters.
+            (TypeScript | JavaScript, WritesField) => &["Field", "Method"],
+            // Types, and imported or exported names: `import { initTRPC }`.
+            (TypeScript | JavaScript, UsesType) => {
+                &["Struct", "Trait", "Enum", "Function", "Const"]
+            }
         }
     }
 }
@@ -2767,6 +2844,80 @@ class Cart : Basket, ICheckout
         );
     }
 
+    /// Kind and name of each definition in `entities` other than imports,
+    /// in source order.
+    fn definitions_of(entities: &[CodeEntity]) -> Vec<(&str, &str)> {
+        entities
+            .iter()
+            .filter(|e| e.entity_type != "Import")
+            .map(|e| (e.entity_type.as_str(), e.name.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn test_parse_file_java_record_and_its_members() {
+        let code = r#"
+public record Point(int x, int y) implements Shape {
+    static final Point ORIGIN = new Point(0, 0);
+
+    double length() {
+        return Math.sqrt(x * x + y * y);
+    }
+}
+"#;
+        let (entities, _) = parse_file(code, "Point.java");
+        assert_eq!(
+            definitions_of(&entities),
+            [
+                ("Struct", "Point"),
+                ("Field", "Point.ORIGIN"),
+                ("Method", "length"),
+            ]
+        );
+        let length = entities.iter().find(|e| e.name == "length").unwrap();
+        assert!(length.definition.starts_with("Point::length"), "{length:?}");
+    }
+
+    #[test]
+    fn test_parse_file_csharp_structs_and_records_with_their_members() {
+        let code = r#"
+namespace Demo;
+
+public readonly struct Point
+{
+    public int X;
+    public int Y { get; init; }
+
+    public double Length() => Math.Sqrt(X * X + Y * Y);
+}
+
+public record Store
+{
+    public string Name { get; set; }
+}
+
+public record CatalogItem(int Id, string Name);
+
+public record struct Money(decimal Amount);
+"#;
+        let (entities, _) = parse_file(code, "Shapes.cs");
+        assert_eq!(
+            definitions_of(&entities),
+            [
+                ("Struct", "Point"),
+                ("Field", "Point.X"),
+                ("Field", "Point.Y"),
+                ("Method", "Length"),
+                ("Struct", "Store"),
+                ("Field", "Store.Name"),
+                ("Struct", "CatalogItem"),
+                ("Struct", "Money"),
+            ]
+        );
+        let length = entities.iter().find(|e| e.name == "Length").unwrap();
+        assert!(length.definition.starts_with("Point::Length"), "{length:?}");
+    }
+
     #[test]
     fn test_parse_file_unknown_extension() {
         let (entities, refs) = parse_file("hello world", "readme.txt");
@@ -2782,5 +2933,60 @@ class Cart : Basket, ICheckout
         assert!(!parse_file("function x(){}", "test.js").0.is_empty());
         assert!(!parse_file("function x(){}", "test.ts").0.is_empty());
         assert!(!parse_file("func x(){}", "test.go").0.is_empty());
+    }
+
+    #[test]
+    fn test_language_of_follows_the_extension() {
+        assert_eq!(language_of("src/main.rs"), Some(LangStyle::Rust));
+        assert_eq!(language_of("app/models.py"), Some(LangStyle::Python));
+        assert_eq!(language_of("web/App.tsx"), Some(LangStyle::TypeScript));
+        assert_eq!(language_of("web/index.jsx"), Some(LangStyle::JavaScript));
+        assert_eq!(language_of("chi.go"), Some(LangStyle::Go));
+        assert_eq!(language_of("Owner.java"), Some(LangStyle::Java));
+        assert_eq!(language_of("Basket.cs"), Some(LangStyle::CSharp));
+        assert_eq!(language_of("README.md"), None);
+    }
+
+    #[test]
+    fn test_target_kinds_are_definition_kinds_a_reference_can_name() {
+        use LangStyle::*;
+        let definition_kinds = [
+            "Function", "Method", "Struct", "Trait", "Enum", "Field", "Const",
+        ];
+        let ref_types = [
+            RefType::Calls,
+            RefType::MethodCall,
+            RefType::ReadsField,
+            RefType::WritesField,
+            RefType::UsesType,
+        ];
+        for language in [Rust, Python, TypeScript, JavaScript, Go, Java, CSharp] {
+            for ref_type in &ref_types {
+                let kinds = ref_type.target_kinds(language);
+                let context = format!("{language:?} {ref_type:?}: {kinds:?}");
+                assert!(!kinds.is_empty(), "{context}");
+                assert!(
+                    kinds.iter().all(|kind| definition_kinds.contains(kind)),
+                    "{context}"
+                );
+                let mut distinct = kinds.to_vec();
+                distinct.sort_unstable();
+                distinct.dedup();
+                assert_eq!(distinct.len(), kinds.len(), "{context}");
+            }
+            // A plain call never names a field...
+            assert!(!RefType::Calls.target_kinds(language).contains(&"Field"));
+            // ...a write names a field first...
+            assert_eq!(RefType::WritesField.target_kinds(language)[0], "Field");
+            // ...and a type use never names a member, such as a property
+            // named after its type.
+            let type_kinds = RefType::UsesType.target_kinds(language);
+            assert!(!type_kinds.contains(&"Field") && !type_kinds.contains(&"Method"));
+        }
+        // Java and C# keep methods and fields apart: a call names a method.
+        for language in [Java, CSharp] {
+            assert_eq!(RefType::Calls.target_kinds(language), ["Method"]);
+            assert_eq!(RefType::MethodCall.target_kinds(language), ["Method"]);
+        }
     }
 }

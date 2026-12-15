@@ -342,14 +342,18 @@ impl Project {
             if let Some(resolved) = resolve_import(&module_name, file, &self.files) {
                 imported_files.extend(imported_submodules(imp, &resolved, &self.files));
                 imported_files.insert(resolved);
+            } else {
+                let submodules = namespace_package_submodules(imp, &module_name, file, &self.files);
+                imported_files.extend(submodules);
             }
         }
         imported_files
     }
 
     /// Add the reference edges of a parsed file, from its file node: to the
-    /// public definitions of the modules it imports with `*`, and to the
-    /// definition each reference resolves to (see [`resolve_reference`]).
+    /// public module-level definitions of the modules it imports with `*`,
+    /// and to the definition each reference resolves to (see
+    /// [`resolve_reference`]).
     fn add_reference_edges(
         &self,
         kg: &mut KnowledgeGraph,
@@ -359,16 +363,29 @@ impl Project {
         transitive: Option<&HashSet<String>>,
     ) {
         let file = parsed_file.path.as_str();
+        let Some(language) = treesitter::language_of(file) else {
+            return;
+        };
+        // The names an import makes visible are those a type use can name:
+        // in Python, classes, functions and module-level constants.
+        let imported_kinds = treesitter::RefType::UsesType.target_kinds(language);
         for imp in &parsed_file.imports {
-            for target_id in
-                wildcard_import_targets(imp, file, &self.packages, &self.files, &self.defs)
-            {
+            let targets = wildcard_import_targets(
+                imp,
+                file,
+                imported_kinds,
+                &self.packages,
+                &self.files,
+                &self.defs,
+            );
+            for target_id in targets {
                 add_reference_edge(kg, file_node_id, target_id, "uses_type", file);
             }
         }
         for reference in &parsed_file.references {
             let target = resolve_reference(
                 &reference.target_name,
+                reference.ref_type.target_kinds(language),
                 file,
                 imports,
                 transitive,
@@ -438,26 +455,41 @@ impl Definitions {
         }
     }
 
-    /// First of `candidates` defined in a file that `in_scope` accepts.
-    fn find(&self, candidates: &[usize], in_scope: impl Fn(&str) -> bool) -> Option<usize> {
-        candidates.iter().copied().find(|&idx| {
-            let entity = &self.entities[idx];
-            entity.node_type != "File" && entity.node_type != "Import" && in_scope(&entity.file)
-        })
+    /// Where the kind of definition `idx` comes in `kinds`, if it is one
+    /// of them.
+    fn kind_rank(&self, idx: usize, kinds: &[&str]) -> Option<usize> {
+        let node_type = self.entities[idx].node_type.as_str();
+        kinds.iter().position(|kind| *kind == node_type)
     }
 
-    /// The first of `candidates`, if they are all the same definition: the
-    /// name is defined exactly once in the project.
-    fn unique(&self, candidates: &[usize]) -> Option<usize> {
-        let mut definitions = candidates.iter().copied().filter(|&idx| {
-            let entity = &self.entities[idx];
-            entity.node_type != "File" && entity.node_type != "Import"
-        });
-        let first = definitions.next()?;
+    /// The one of `candidates`, defined in a file that `in_scope` accepts,
+    /// whose kind comes first in `kinds`; the first of them if several
+    /// have that kind.
+    fn find(
+        &self,
+        candidates: &[usize],
+        kinds: &[&str],
+        in_scope: impl Fn(&str) -> bool,
+    ) -> Option<usize> {
+        candidates
+            .iter()
+            .copied()
+            .filter(|&idx| in_scope(&self.entities[idx].file))
+            .filter_map(|idx| Some((self.kind_rank(idx, kinds)?, idx)))
+            .min_by_key(|&(rank, _)| rank)
+            .map(|(_, idx)| idx)
+    }
+
+    /// The first of `candidates`, if they are all the same definition and
+    /// it is of one of `kinds`: the name is defined exactly once in the
+    /// project, as something the reference can name. Definitions of other
+    /// kinds count too: a name that the project gives to several things is
+    /// a common name, which libraries are likely to use as well.
+    fn unique(&self, candidates: &[usize], kinds: &[&str]) -> Option<usize> {
+        let first = *candidates.first()?;
         let id = self.entities[first].id;
-        definitions
-            .all(|idx| self.entities[idx].id == id)
-            .then_some(first)
+        let defined_once = candidates.iter().all(|&idx| self.entities[idx].id == id);
+        (defined_once && self.kind_rank(first, kinds).is_some()).then_some(first)
     }
 }
 
@@ -552,9 +584,14 @@ fn add_reference_edge(kg: &mut KnowledgeGraph, from: u64, to: u64, relation: &st
 /// 1. the referencing file itself;
 /// 2. files it imports, then files those re-export from (one hop);
 /// 3. the whole project, only if the name has 4+ characters and exactly
-///    one definition.
+///    one definition there, of whatever kind.
+///
+/// Only definitions of one of `kinds`, the kinds the reference can name
+/// (see [`treesitter::RefType::target_kinds`]), are candidates, in every
+/// scope. Within a scope, the kind that comes first in `kinds` wins.
 fn resolve_reference(
     target_name: &str,
+    kinds: &[&str],
     file: &str,
     imports: Option<&HashSet<String>>,
     transitive_imports: Option<&HashSet<String>>,
@@ -563,14 +600,16 @@ fn resolve_reference(
     let candidates = defs.by_lookup.get(target_name)?;
     let defined_in = |files: Option<&HashSet<String>>| {
         let files = files?;
-        defs.find(candidates, |candidate_file| files.contains(candidate_file))
+        defs.find(candidates, kinds, |candidate_file| {
+            files.contains(candidate_file)
+        })
     };
-    defs.find(candidates, |candidate_file| candidate_file == file)
+    defs.find(candidates, kinds, |candidate_file| candidate_file == file)
         .or_else(|| defined_in(imports))
         .or_else(|| defined_in(transitive_imports))
         .or_else(|| {
             if target_name.len() >= 4 {
-                defs.unique(candidates)
+                defs.unique(candidates, kinds)
             } else {
                 None
             }
@@ -578,10 +617,13 @@ fn resolve_reference(
 }
 
 /// Definitions that a Python `from module import *` makes visible in a
-/// file: the public (not `_`-prefixed) definitions of the imported file.
+/// file: the public (not `_`-prefixed) definitions of the imported file
+/// that are of one of `kinds`. Not methods or class attributes, which are
+/// reached through their class.
 fn wildcard_import_targets(
     import_text: &str,
     file: &str,
+    kinds: &[&str],
     package_map: &HashMap<String, String>,
     all_files: &HashSet<String>,
     defs: &Definitions,
@@ -606,9 +648,7 @@ fn wildcard_import_targets(
         .flatten()
         .map(|&idx| &defs.entities[idx])
         .filter(|entity| {
-            entity.node_type != "File"
-                && entity.node_type != "Import"
-                && !entity.name.starts_with('_')
+            kinds.contains(&entity.node_type.as_str()) && !entity.name.starts_with('_')
         })
         .map(|entity| entity.id)
         .collect()
@@ -632,44 +672,85 @@ fn build_import_map(
 /// Submodules named in `from package import a, b` when `package` resolved
 /// to its `__init__.py` or `index` file: `from rest_framework import
 /// serializers` also imports `rest_framework/serializers.py`.
+///
+/// A submodule is in the package's directory, which can be the project
+/// root: `a` is `package/a.py` or `package/a/__init__.py`, where `from .a
+/// import ...` in `__init__.py` would find it. If neither file is there,
+/// `a` is a name that `__init__.py` defines, such as a function, and no
+/// file is looked for elsewhere: an `a.py` in another directory is
+/// another module.
 fn imported_submodules(
     import_text: &str,
     package_file: &str,
     all_files: &HashSet<String>,
 ) -> Vec<String> {
-    let first_line = import_text.lines().next().unwrap_or("");
-    if !first_line.contains(" import ") || first_line.starts_with("import ") {
-        return Vec::new();
-    }
     let is_package_index = ["__init__.py", "index.ts", "index.js"]
         .iter()
         .any(|index| package_file.ends_with(index));
+    if !is_package_index {
+        return Vec::new();
+    }
     let package_dir = Path::new(package_file)
         .parent()
         .map(|dir| normalize_code_path(&dir.to_string_lossy()))
         .unwrap_or_default();
-    if !is_package_index || package_dir.is_empty() {
+    imported_module_names(import_text)
+        .into_iter()
+        .filter_map(|name| resolve_relative_import(&format!(".{name}"), &package_dir, all_files))
+        .collect()
+}
+
+/// Submodules named in a Python `from . import a, b`, `from .. import a`
+/// or `from .sub import a` in `file` when the package, `module_name`,
+/// resolved to no file: it can be a namespace package, a directory without
+/// `__init__.py`. In the distutils that setuptools vendors, `from . import
+/// base` in `compilers/C/unix.py` imports `compilers/C/base.py`.
+///
+/// Each name is looked up as the relative module it is, such as `.a`,
+/// `..a` or `.sub.a`, which names one place.
+fn namespace_package_submodules(
+    import_text: &str,
+    module_name: &str,
+    file: &str,
+    all_files: &HashSet<String>,
+) -> Vec<String> {
+    if !file.ends_with(".py") || !module_name.starts_with('.') {
         return Vec::new();
     }
+    let current_dir = Path::new(file)
+        .parent()
+        .map(|dir| normalize_code_path(&dir.to_string_lossy()))
+        .unwrap_or_default();
+    // `.` and `..` already end with the dot before a name, `.sub` does not.
+    let separator = if module_name.ends_with('.') { "" } else { "." };
+    imported_module_names(import_text)
+        .into_iter()
+        .filter_map(|name| {
+            let submodule = format!("{module_name}{separator}{name}");
+            resolve_relative_import(&submodule, &current_dir, all_files)
+        })
+        .collect()
+}
 
+/// The names in a `from package import a, b` statement that can be
+/// modules: those that start with a lowercase letter, since capitalized
+/// names are classes. Only the first line of the statement is read.
+fn imported_module_names(import_text: &str) -> Vec<&str> {
+    let first_line = import_text.lines().next().unwrap_or("");
+    if !first_line.contains(" import ") || first_line.starts_with("import ") {
+        return Vec::new();
+    }
     let names = first_line.split(" import ").last().unwrap_or("");
     names
         .split(',')
-        .filter_map(|part| {
-            let name = part
-                .split_whitespace()
+        .map(|part| {
+            part.split_whitespace()
                 .next()
                 .unwrap_or("")
                 .trim_matches('(')
-                .trim();
-            // Lowercase names are modules; capitalized ones are classes.
-            let is_module = name.chars().next().is_some_and(|c| c.is_lowercase());
-            if is_module {
-                resolve_import_to_file(name, package_file, all_files)
-            } else {
-                None
-            }
+                .trim()
         })
+        .filter(|name| name.chars().next().is_some_and(|c| c.is_lowercase()))
         .collect()
 }
 
@@ -978,9 +1059,12 @@ fn resolve_import_to_file(
 ///
 /// The path is read with POSIX semantics (see [`relative_import_steps`]):
 /// from `src/sub`, `../utils` is `src/utils` and `../../utils` is `utils`.
-/// It is tried as a module file with each extension, then as a directory
-/// with an index file. A path that ends at a directory, such as `..` or
-/// the `.` of Python's `from . import x`, is tried only as a directory.
+/// It is tried as written, since Node, Deno and Bun load `./legacy.js`
+/// and `./router.ts` as they are; then as the TypeScript source of a
+/// JavaScript file (see [`typescript_sources`]); then as a module file
+/// with each extension; then as a directory with an index file. A path
+/// that ends at a directory, such as `..` or the `.` of Python's
+/// `from . import x`, is tried only as a directory.
 ///
 /// Unlike a bare module, a relative import is not looked for anywhere else
 /// in the project: it names one place, and a file with the same name
@@ -1008,12 +1092,13 @@ fn resolve_relative_import(
     let path = dirs.join("/");
     let names_directory = matches!(steps.last(), None | Some(&("" | "." | "..")));
 
-    let module_files = [
+    let extensions = [
         ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".cs",
-    ]
-    .iter()
-    .filter(|_| !names_directory)
-    .map(|ext| format!("{path}{ext}"));
+    ];
+    let module_files = std::iter::once(path.clone())
+        .chain(typescript_sources(&path))
+        .chain(extensions.iter().map(|ext| format!("{path}{ext}")))
+        .filter(|_| !names_directory);
     let index_files = ["index.ts", "index.js", "index.tsx", "__init__.py", "mod.rs"]
         .iter()
         .map(|index| {
@@ -1026,6 +1111,22 @@ fn resolve_relative_import(
     module_files
         .chain(index_files)
         .find(|candidate| all_files.contains(candidate))
+}
+
+/// The TypeScript files that compile to the JavaScript file at `path`,
+/// in the order TypeScript looks for them: `x.ts` and `x.tsx` for `x.js`,
+/// and `x.tsx` for `x.jsx`, which a `.tsx` file compiles to when its JSX
+/// is kept. An ES module names the file it imports as it will be at run
+/// time, so `import { db } from './db.js'` loads db.ts.
+fn typescript_sources(path: &str) -> Vec<String> {
+    let (stem, sources): (&str, &[&str]) = if let Some(stem) = path.strip_suffix(".js") {
+        (stem, &[".ts", ".tsx"])
+    } else if let Some(stem) = path.strip_suffix(".jsx") {
+        (stem, &[".tsx"])
+    } else {
+        return Vec::new();
+    };
+    sources.iter().map(|ext| format!("{stem}{ext}")).collect()
 }
 
 /// The steps of the path that a relative import names: directory names,
@@ -1292,6 +1393,59 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_import_to_file_takes_a_relative_path_with_its_extension() {
+        let files = file_set(&[
+            "scripts/build.js",
+            "scripts/build.ts",
+            "src/legacy.js",
+            "src/router.ts",
+            "src/utils.js",
+            "src/utils.ts",
+        ]);
+        assert_resolves(
+            &files,
+            &[
+                // The file the path names, as Node, Deno and Bun load it.
+                ("./legacy.js", "src/main.js", Some("src/legacy.js")),
+                ("./router.ts", "src/main.ts", Some("src/router.ts")),
+                ("../src/legacy.js", "scripts/run.js", Some("src/legacy.js")),
+                // The file as written, also when another file has its stem.
+                ("./build.ts", "scripts/run.js", Some("scripts/build.ts")),
+                ("./utils.js", "src/main.js", Some("src/utils.js")),
+                // Without an extension, as before.
+                ("./utils", "src/main.ts", Some("src/utils.ts")),
+                ("./missing.ts", "src/main.ts", None),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_resolve_import_to_file_finds_typescript_sources_of_javascript_paths() {
+        let files = file_set(&[
+            "src/App.tsx",
+            "src/Button.tsx",
+            "src/db.ts",
+            "src/lib/index.ts",
+            "src/sub/trpc.ts",
+        ]);
+        assert_resolves(
+            &files,
+            &[
+                // An ES module imports a TypeScript file by the name of the
+                // JavaScript file it compiles to, as in tRPC's examples.
+                ("./db.js", "src/main.ts", Some("src/db.ts")),
+                ("./trpc.js", "src/sub/a.ts", Some("src/sub/trpc.ts")),
+                ("../db.js", "src/sub/a.ts", Some("src/db.ts")),
+                ("./lib/index.js", "src/main.ts", Some("src/lib/index.ts")),
+                ("./App.js", "src/main.tsx", Some("src/App.tsx")),
+                // `.jsx`: a `.tsx` file whose JSX the compiler keeps.
+                ("./Button.jsx", "src/main.tsx", Some("src/Button.tsx")),
+                ("./missing.js", "src/main.ts", None),
+            ],
+        );
+    }
+
+    #[test]
     fn test_resolve_import_to_file_counts_python_relative_dots() {
         let files = file_set(&[
             "lib/models.py",
@@ -1394,6 +1548,83 @@ mod tests {
                 (".sub.models", "pkg/views.py", None),
             ],
         );
+    }
+
+    #[test]
+    fn test_imported_submodules_are_looked_for_only_in_the_package() {
+        let files = file_set(&[
+            "app/commands/inspect.py",
+            "app/console.py",
+            "lib/utils/__init__.py",
+            "pkg/__init__.py",
+            "pkg/console.py",
+            "pkg/sub/__init__.py",
+        ]);
+        let submodules = |import: &str| imported_submodules(import, "pkg/__init__.py", &files);
+        // A module and a subpackage of `pkg`, not the `console.py` elsewhere.
+        assert_eq!(
+            submodules("from pkg import console, sub"),
+            ["pkg/console.py", "pkg/sub/__init__.py"]
+        );
+        // Names that `pkg/__init__.py` defines. The files with the same
+        // names elsewhere are other modules.
+        assert!(submodules("from pkg import inspect, utils").is_empty());
+        assert_eq!(
+            submodules("from . import inspect, console"),
+            ["pkg/console.py"]
+        );
+
+        // A package at the project root.
+        let files = file_set(&["__init__.py", "helpers.py", "lib/helpers.py"]);
+        assert_eq!(
+            imported_submodules("from . import helpers", "__init__.py", &files),
+            ["helpers.py"]
+        );
+    }
+
+    #[test]
+    fn test_namespace_package_submodules_are_looked_for_where_the_import_says() {
+        // No `__init__.py`: each directory is a namespace package, as in
+        // setuptools' `distutils/compilers`.
+        let files = file_set(&[
+            "ccompiler.py",
+            "compilers/C/base.py",
+            "compilers/C/tests/test_unix.py",
+            "compilers/C/unix.py",
+            "compilers/errors.py",
+            "compilers/platform/macos.py",
+            "errors.py",
+        ]);
+        let submodules = |import: &str, file: &str| {
+            let module = extract_module_from_import(import);
+            namespace_package_submodules(import, &module, file, &files)
+        };
+        let test_unix = "compilers/C/tests/test_unix.py";
+        assert_eq!(
+            submodules("from . import base", "compilers/C/unix.py"),
+            ["compilers/C/base.py"]
+        );
+        assert_eq!(
+            submodules("from .. import base, unix", test_unix),
+            ["compilers/C/base.py", "compilers/C/unix.py"]
+        );
+        assert_eq!(
+            submodules("from ... import errors", test_unix),
+            ["compilers/errors.py"]
+        );
+        assert_eq!(
+            submodules("from ..platform import macos", "compilers/C/unix.py"),
+            ["compilers/platform/macos.py"]
+        );
+        assert_eq!(
+            submodules("from .compilers.C import base", "ccompiler.py"),
+            ["compilers/C/base.py"]
+        );
+        // No `compilers/C/errors.py`: the files elsewhere are other modules.
+        assert!(submodules("from . import errors", "compilers/C/unix.py").is_empty());
+        // Only relative Python imports name a namespace package.
+        assert!(submodules("from compilers.C import base", "ccompiler.py").is_empty());
+        assert!(submodules("import { base } from './compilers/C'", "ccompiler.ts").is_empty());
     }
 
     #[test]
@@ -1729,6 +1960,69 @@ class OwnerController {
     }
 
     #[test]
+    fn test_bootstrap_looks_for_imported_submodules_only_in_the_package() {
+        let dir = tempdir().unwrap();
+        // As in pip: `inspect` is a function that rich's `__init__.py`
+        // defines, and `commands/inspect.py` is another module. Two
+        // definitions of each name, so that only the imports can pick one.
+        let console = "class Console:\n    pass\n";
+        let command = |class: &str| format!("class {class}:\n    def run(self):\n        pass\n");
+        write_files(
+            dir.path(),
+            &[
+                ("rich/__init__.py", "def inspect(obj):\n    return obj\n"),
+                ("rich/console.py", console),
+                ("lib/console.py", console),
+                (
+                    "rich/diagnose.py",
+                    "from rich import console, inspect\n\n\n\
+                     def report(command):\n    inspect(console.Console())\n    command.run()\n",
+                ),
+                ("commands/inspect.py", &command("InspectCommand")),
+                ("commands/install.py", &command("InstallCommand")),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            referencing_files(&kg, "Console", "rich/console.py"),
+            ["rich/diagnose.py"]
+        );
+        assert!(referencing_files(&kg, "Console", "lib/console.py").is_empty());
+        // diagnose.py imports no `run`.
+        assert!(referencing_files(&kg, "run", "commands/inspect.py").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_finds_submodules_of_namespace_packages() {
+        let dir = tempdir().unwrap();
+        // As in setuptools' `distutils/compilers`, whose directories have
+        // no `__init__.py`. Two `Compiler` classes, so that only the import
+        // can pick one.
+        let compiler = "class Compiler:\n    pass\n";
+        write_files(
+            dir.path(),
+            &[
+                ("compilers/C/base.py", compiler),
+                ("legacy/base.py", compiler),
+                (
+                    "compilers/C/unix.py",
+                    "from . import base\n\n\nclass UnixCompiler(base.Compiler):\n    pass\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            referencing_files(&kg, "Compiler", "compilers/C/base.py"),
+            ["compilers/C/unix.py"]
+        );
+        assert!(referencing_files(&kg, "Compiler", "legacy/base.py").is_empty());
+    }
+
+    #[test]
     fn test_bootstrap_resolves_parent_relative_imports() {
         let dir = tempdir().unwrap();
         // Two definitions of each name, so that only the import can pick
@@ -1772,6 +2066,64 @@ class OwnerController {
             ["pkg/sub/views.py"]
         );
         assert!(referencing_files(&kg, "User", "lib/models.py").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_resolves_imports_that_name_the_javascript_file() {
+        let dir = tempdir().unwrap();
+        // The server imports db.ts, trpc.ts and render.tsx by the names of
+        // the JavaScript files they compile to, as tRPC's examples do. Each
+        // name is defined twice, so that only the import can pick the
+        // right one.
+        let get_user = "export function getUser() {}\n";
+        let router = "export function router() {}\n";
+        let render = "export function render() {}\n";
+        let helper = "export function helper() {}\n";
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/server/index.ts",
+                    "import { getUser } from './db.js';\n\
+                     import { router } from '../trpc.js';\n\
+                     import { render } from '../ui/render.jsx';\n\
+                     \n\
+                     getUser();\nrouter();\nrender();\n",
+                ),
+                ("src/server/db.ts", get_user),
+                ("src/trpc.ts", router),
+                ("src/ui/render.tsx", render),
+                ("lib/db.ts", get_user),
+                ("lib/trpc.ts", router),
+                ("lib/render.tsx", render),
+                // A JavaScript file imported by its own name.
+                (
+                    "scripts/main.js",
+                    "import { helper } from './helper.js';\n\nhelper();\n",
+                ),
+                ("scripts/helper.js", helper),
+                ("lib/helper.js", helper),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        for (name, file, user) in [
+            ("getUser", "src/server/db.ts", "src/server/index.ts"),
+            ("router", "src/trpc.ts", "src/server/index.ts"),
+            ("render", "src/ui/render.tsx", "src/server/index.ts"),
+            ("helper", "scripts/helper.js", "scripts/main.js"),
+        ] {
+            assert_eq!(referencing_files(&kg, name, file), [user], "{file}");
+        }
+        for (name, file) in [
+            ("getUser", "lib/db.ts"),
+            ("router", "lib/trpc.ts"),
+            ("render", "lib/render.tsx"),
+            ("helper", "lib/helper.js"),
+        ] {
+            assert!(referencing_files(&kg, name, file).is_empty(), "{file}");
+        }
     }
 
     const MODELS_PY: &str = "\
@@ -2234,5 +2586,414 @@ namespace Demo
             [from_user("reads"), from_user("writes")]
         );
         assert_eq!(references_to_entity(&kg, "Compute"), [from_user("calls")]);
+    }
+
+    #[test]
+    fn test_bootstrap_links_uses_of_records_and_structs() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("Point.java", "record Point(int x, int y) {}\n"),
+                (
+                    "Plot.java",
+                    "class Plot {\n    Point origin() { return new Point(0, 0); }\n}\n",
+                ),
+                (
+                    "Shapes.cs",
+                    "public struct Size\n{\n    public int Width;\n}\n\n\
+                     public record Label(string Text);\n",
+                ),
+                (
+                    "Canvas.cs",
+                    "class Canvas\n{\n    int Area(Size size, Label label) => size.Width;\n}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        let uses_type = |file: &str| [(file.to_string(), "uses_type".to_string())];
+        assert_eq!(references_to_entity(&kg, "Point"), uses_type("Plot.java"));
+        assert_eq!(references_to_entity(&kg, "Size"), uses_type("Canvas.cs"));
+        assert_eq!(references_to_entity(&kg, "Label"), uses_type("Canvas.cs"));
+        assert_eq!(
+            references_to_entity(&kg, "Size.Width"),
+            [("Canvas.cs".to_string(), "reads".to_string())]
+        );
+    }
+
+    /// `(file, relation)` pairs, as [`references_to_entity`] lists them.
+    fn refs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(file, relation)| (file.to_string(), relation.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_bootstrap_java_calls_name_methods_not_fields() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "NamedEntity.java",
+                    r#"
+public class NamedEntity {
+    private String name;
+
+    public String getName() { return this.name; }
+}
+"#,
+                ),
+                // spring-petclinic: Spring's `view().name(...)` is not a use
+                // of the only `name` in the project, a field.
+                (
+                    "VetController.java",
+                    r#"
+class VetController {
+    String show(ModelAndView view) {
+        return view.name("vets").toString();
+    }
+}
+"#,
+                ),
+                // A builder method and the field it sets, declared first.
+                (
+                    "Options.java",
+                    r#"
+class Options {
+    int size;
+
+    Options size(int size) { this.size = size; return this; }
+
+    Options grow() { return size(this.size + 1); }
+}
+"#,
+                ),
+                (
+                    "Main.java",
+                    "class Main {\n    Options options() { return new Options().size(3); }\n}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            referencing_files(&kg, "NamedEntity.name", "NamedEntity.java"),
+            ["NamedEntity.java"]
+        );
+        // `size` names two definitions, so the call in Main.java, which is
+        // outside their file, is not linked to either.
+        assert_eq!(
+            references_to_entity(&kg, "size"),
+            refs(&[("Options.java", "calls")])
+        );
+        assert_eq!(
+            references_to_entity(&kg, "Options.size"),
+            refs(&[("Options.java", "reads"), ("Options.java", "writes")])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_csharp_types_and_calls_do_not_name_properties() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                // eShop: `Task.Delay(...)` is not a use of the only `Delay`
+                // in the project, a property.
+                (
+                    "AnimationBase.cs",
+                    "public class AnimationBase\n{\n    public uint Delay { get; set; }\n}\n",
+                ),
+                (
+                    "Startup.cs",
+                    "class Startup\n{\n    async Task Run()\n    {\n        await Task.Delay(100);\n    }\n}\n",
+                ),
+                // A property named after its type, declared before the type...
+                (
+                    "Models.cs",
+                    "public class Holder\n{\n    public Basket Basket { get; set; }\n}\n\n\
+                     public class Basket\n{\n}\n",
+                ),
+                // ...and one named after a library type.
+                (
+                    "BasketTests.cs",
+                    "public class BasketTests\n{\n    public TestContext TestContext { get; set; }\n}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert!(references_to_entity(&kg, "AnimationBase.Delay").is_empty());
+        assert_eq!(
+            references_to_entity(&kg, "Basket"),
+            refs(&[("Models.cs", "uses_type")])
+        );
+        assert!(references_to_entity(&kg, "Holder.Basket").is_empty());
+        assert!(references_to_entity(&kg, "BasketTests.TestContext").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_python_references_prefer_the_kind_they_name() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "models.py",
+                    r#"
+class Client:
+    json = None
+
+
+class Response:
+    def json(self):
+        return {}
+
+    @property
+    def text(self):
+        return ""
+
+
+class Route:
+    deprecated = False
+
+
+class User:
+    pass
+"#,
+                ),
+                (
+                    "app.py",
+                    r#"
+from models import Response, User
+
+
+def fetch(response: Response):
+    deprecated()
+    user = User()
+    return response.json(), response.text, user
+"#,
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // A method call names the method, not the attribute declared first.
+        assert_eq!(
+            references_to_entity(&kg, "json"),
+            refs(&[("app.py", "calls")])
+        );
+        assert!(references_to_entity(&kg, "Client.json").is_empty());
+        // A property is read like an attribute.
+        assert_eq!(
+            references_to_entity(&kg, "text"),
+            refs(&[("app.py", "reads")])
+        );
+        // A plain call names a function or a class, not an attribute.
+        assert!(references_to_entity(&kg, "Route.deprecated").is_empty());
+        assert_eq!(
+            references_to_entity(&kg, "User"),
+            refs(&[("app.py", "calls"), ("app.py", "uses_type")])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_typescript_references_skip_definitions_they_cannot_name() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "retry.ts",
+                    "export function withRetry() {}\n\n\
+                     export function shape() {\n  const object = {};\n  return object;\n}\n",
+                ),
+                (
+                    "client.ts",
+                    r#"import { withRetry } from './retry';
+
+interface Hooks {
+  withRetry: () => void;
+}
+
+export function run(hooks: Hooks) {
+  withRetry();
+  hooks.withRetry();
+  return z.object();
+}
+"#,
+                ),
+                ("trpc.ts", "export const initTRPC = { create() {} };\n"),
+                (
+                    "server.ts",
+                    "import { initTRPC } from './trpc';\n\nconst t = initTRPC.create();\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // The call names the imported function, not the property in its
+        // own file...
+        assert_eq!(
+            references_to_entity(&kg, "withRetry"),
+            refs(&[("client.ts", "calls"), ("client.ts", "uses_type")])
+        );
+        // ...and the method call names the property.
+        assert_eq!(
+            references_to_entity(&kg, "Hooks.withRetry"),
+            refs(&[("client.ts", "calls")])
+        );
+        // Zod's `z.object()` is not a use of a constant declared in a
+        // function of an imported file.
+        assert!(references_to_entity(&kg, "object").is_empty());
+        // An imported constant is still used where it is imported.
+        assert_eq!(
+            references_to_entity(&kg, "initTRPC"),
+            refs(&[("server.ts", "uses_type")])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_rust_method_calls_name_methods_and_writes_name_fields() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[(
+                "src/lib.rs",
+                r#"
+pub struct Config {
+    line_number: bool,
+}
+
+pub struct Builder {
+    config: Config,
+}
+
+impl Builder {
+    pub fn line_number(&mut self, yes: bool) -> &mut Builder {
+        self.config.line_number = yes;
+        self
+    }
+}
+
+pub fn build(b: &mut Builder) {
+    b.line_number(true);
+}
+"#,
+            )],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        assert_eq!(
+            references_to_entity(&kg, "line_number"),
+            refs(&[("src/lib.rs", "calls")])
+        );
+        assert_eq!(
+            references_to_entity(&kg, "Config.line_number"),
+            refs(&[("src/lib.rs", "writes")])
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_go_type_uses_do_not_name_methods() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "chain.go",
+                    r#"package chi
+
+import "net/http"
+
+type Middlewares []func(http.Handler) http.Handler
+
+func (mws Middlewares) HandlerFunc(h http.HandlerFunc) http.Handler {
+	return h
+}
+"#,
+                ),
+                (
+                    "mux.go",
+                    r#"package chi
+
+import "net/http"
+
+type Mux struct{}
+
+func (mx *Mux) Get(pattern string, handlerFn http.HandlerFunc) {}
+
+func (mx *Mux) Route(pattern string) {}
+
+func (mx *Mux) Routes() []Route {
+	return nil
+}
+"#,
+                ),
+                (
+                    "tree.go",
+                    "package chi\n\ntype Route struct {\n\tPattern string\n}\n",
+                ),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // chi: `http.HandlerFunc` is net/http's type, not chi's method.
+        assert!(references_to_entity(&kg, "HandlerFunc").is_empty());
+        // `[]Route` names a type, not the method `Route` in the same file.
+        assert!(referencing_files(&kg, "Route", "mux.go").is_empty());
+    }
+
+    #[test]
+    fn test_bootstrap_wildcard_import_names_module_level_definitions() {
+        let dir = tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "pkg/_models.py",
+                    r#"
+TIMEOUT = 5
+
+
+class Client:
+    timeout = TIMEOUT
+
+    def send(self):
+        pass
+
+
+def request():
+    pass
+
+
+def _helper():
+    pass
+"#,
+                ),
+                ("pkg/__init__.py", "from ._models import *\n"),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        let from_init = refs(&[("pkg/__init__.py", "uses_type")]);
+        assert_eq!(references_to_entity(&kg, "TIMEOUT"), from_init);
+        assert_eq!(references_to_entity(&kg, "Client"), from_init);
+        assert_eq!(references_to_entity(&kg, "request"), from_init);
+        // Members are reached through their class, and `_helper` is private.
+        assert!(references_to_entity(&kg, "Client.timeout").is_empty());
+        assert!(references_to_entity(&kg, "send").is_empty());
+        assert!(references_to_entity(&kg, "_helper").is_empty());
     }
 }
