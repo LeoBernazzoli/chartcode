@@ -503,11 +503,12 @@ impl Definitions {
     /// A name used on its own may, and so may a member access to a
     /// definition that is no member, such as the function in `pkg.F`. A
     /// member access to a field or method may only if the receiver or the
-    /// file names the member's type: `User.find()`, or `user.save()` in a
-    /// file that defines `User` or names it on its own, as a type, in a
-    /// call or (Python, TypeScript) in an import. Otherwise nothing says
-    /// that the receiver is of that type, and the member is as likely one
-    /// of a library: `response.status_code`, `"...".format()`.
+    /// file names the member's type: `User.find()`, `user.save()` (see
+    /// [`is_named_after`]), or any receiver in a file that defines `User`
+    /// or names it on its own, as a type, in a call or (Python,
+    /// TypeScript) in an import. Otherwise nothing says that the receiver
+    /// is of that type, and the member is as likely one of a library:
+    /// `response.status_code`, `"...".format()`.
     fn may_link_project_wide(
         &self,
         idx: usize,
@@ -525,8 +526,50 @@ impl Definitions {
             return false;
         };
         named_types.contains(owner)
-            || matches!(receiver, treesitter::Receiver::Name(name) if name == owner)
+            || matches!(receiver, treesitter::Receiver::Name(name) if is_named_after(name, owner))
     }
+}
+
+/// Whether the variable `name` is named after the type `type_name`: it has
+/// the same words (see [`identifier_words`]). `response` for `Response`,
+/// `url` for `URL`, `catalog_item` and `catalogItem` for `CatalogItem`,
+/// and `User` for `User` itself. Not the module `tarfile` for `TarFile`.
+fn is_named_after(name: &str, type_name: &str) -> bool {
+    let words = identifier_words(name);
+    !words.is_empty() && words == identifier_words(type_name)
+}
+
+/// The words of an identifier, in lower case: `http` and `response` for
+/// `http_response`, `httpResponse` and `HTTPResponse`. Underscores (and
+/// `$`) separate words, and a capital starts one after a lower-case letter
+/// or a digit, or after a capital if a lower-case letter follows it.
+fn identifier_words(identifier: &str) -> Vec<String> {
+    let chars: Vec<char> = identifier.chars().collect();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            continue;
+        }
+        if c.is_uppercase() && !word.is_empty() {
+            let previous = chars[i - 1];
+            let lower_next = chars.get(i + 1).is_some_and(|next| next.is_lowercase());
+            if previous.is_lowercase()
+                || previous.is_ascii_digit()
+                || (previous.is_uppercase() && lower_next)
+            {
+                words.push(std::mem::take(&mut word));
+            }
+        }
+        word.extend(c.to_lowercase());
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
 }
 
 /// Add every parsed entity as a node. Imports become nodes too, but are not
@@ -3356,5 +3399,59 @@ impl Glob {
             without_ids(&kg),
             without_ids(&indexed_from_scratch(dir.path()))
         );
+    }
+
+    #[test]
+    fn test_bootstrap_member_access_links_project_wide_on_a_receiver_named_after_its_type() {
+        let dir = tempdir().unwrap();
+        let controller = |class: &str, variable: &str| {
+            format!(
+                "package demo;\n\npublic class {class} {{\n    public double price(Repository repository) {{\n        var {variable} = repository.find();\n        return {variable}.getPrice();\n    }}\n}}\n"
+            )
+        };
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "CatalogItem.java",
+                    "package demo;\n\npublic class CatalogItem {\n    public double getPrice() {\n        return 0;\n    }\n}\n",
+                ),
+                (
+                    "ItemController.java",
+                    &controller("ItemController", "catalogItem"),
+                ),
+                ("PetController.java", &controller("PetController", "pet")),
+            ],
+        );
+
+        let kg = indexed_from_scratch(dir.path());
+
+        // Neither controller names `CatalogItem`, but one reads the member
+        // on a variable named after it.
+        assert_eq!(
+            references_to_entity(&kg, "getPrice"),
+            refs(&[("ItemController.java", "calls")])
+        );
+    }
+
+    #[test]
+    fn test_a_variable_is_named_after_a_type_with_the_same_words() {
+        assert!(is_named_after("response", "Response"));
+        assert!(is_named_after("url", "URL"));
+        assert!(is_named_after("catalog_item", "CatalogItem"));
+        assert!(is_named_after("catalogItem", "CatalogItem"));
+        assert!(is_named_after("http_response", "HTTPResponse"));
+        assert!(is_named_after("_box", "Box"));
+        assert!(is_named_after("User", "User"));
+        // Some of the type's words, or the same letters in other words.
+        assert!(!is_named_after("client", "BaseClient"));
+        assert!(!is_named_after("route", "APIRoute"));
+        assert!(!is_named_after("users", "User"));
+        assert!(!is_named_after("tarfile", "TarFile"));
+        assert!(!is_named_after("_", "Box"));
+
+        assert_eq!(identifier_words("HTTPResponse"), ["http", "response"]);
+        assert_eq!(identifier_words("v2Client"), ["v2", "client"]);
+        assert_eq!(identifier_words("__init__"), ["init"]);
     }
 }
