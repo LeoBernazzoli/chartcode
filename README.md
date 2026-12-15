@@ -89,6 +89,7 @@ What the resolver handles:
 - Cross-file field access: `user.password_hash` in `auth.py` is a read of `User.password_hash` in `models.py`
 - Keyword-argument writes: `User(password_hash=...)`
 - Named and wildcard imports: `from models import User`, `from ._exceptions import *`
+- Relative imports, also from parent directories: `from ..models import User`, `import { helper } from '../utils'`
 - Monorepo package imports: `import { TRPCError } from '@trpc/server'`
 - Re-exports one level deep (A imports B, which re-exports from C)
 - TypeScript export specifiers: `export { TRPCError }`
