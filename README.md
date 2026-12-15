@@ -50,20 +50,25 @@ flowchart LR
 
 1. **Index.** `chartcode init` parses every Python, TypeScript, JavaScript,
    Go, Java, Rust and C# file with tree-sitter. Definitions (classes,
-   functions, methods, fields, ...) become nodes. References (calls, field
-   reads and writes, type uses, keyword arguments, imports) become edges
-   from the file that contains them. Each reference is resolved in the
-   closest scope that defines the name: the same file, then the files it
-   imports (in Python, TypeScript, JavaScript and Rust, including monorepo
-   package names and one level of re-exports), then the whole project, but
-   only if the name has at least four characters and is defined exactly
-   once there. Anything still ambiguous stays unlinked rather than guessed.
-   An import that several files could satisfy, such as two `utils.py`,
-   goes to the one nearest the importing file, and files are read in name
-   order, so indexing the same commit twice gives the same graph. A Python
-   import of a standard-library module, such as `import logging`, does not
-   go to a project file like `utils/logging.py`.
-   Indexing tRPC (940 files) takes about half a second on an Apple M6.
+   records, structs, functions, methods, fields, ...) become nodes.
+   References (calls, field reads and writes, type uses, keyword arguments,
+   imports) become edges from the file that contains them. A reference
+   links only to a definition of a kind it can name: a call names a
+   function, method or class, not a field, and a type use names a type,
+   not a property named after it. It is resolved in the closest scope that
+   has such a definition: the same file, then the files it imports (in
+   Python, TypeScript, JavaScript and Rust, including monorepo package
+   names and one level of re-exports), then the whole project, but only if
+   the name has at least four characters and is defined exactly once
+   there. Within a scope, the likeliest kind wins: `response.json()` names
+   a method `json` rather than an attribute `json`. Anything still
+   ambiguous stays unlinked rather than guessed. An import that several
+   files could satisfy, such as two `utils.py`, goes to the one nearest
+   the importing file, and files are read in name order, so indexing the
+   same commit twice gives the same graph. A Python import of a
+   standard-library module, such as `import logging`, does not go to a
+   project file like `utils/logging.py`. Indexing tRPC (940 files) takes
+   about half a second on an Apple M6.
 2. **Rules.** `init` also writes `.claude/rules/`: a project map and the
    recorded decisions, which load in every session, and a rule for each
    source file with more than three definitions, listing how often each one
@@ -88,6 +93,7 @@ What the resolver handles:
 
 - Cross-file field access: `user.password_hash` in `auth.py` is a read of `User.password_hash` in `models.py`
 - Keyword-argument writes: `User(password_hash=...)`
+- Kinds of definition: Spring's `view().name(...)` is not a call of a field `name`, and in `public Basket Basket { get; set; }` the type `Basket` is not the property
 - Named and wildcard imports: `from models import User`, `from ._exceptions import *`
 - Relative imports, also from parent directories: `from ..models import User`, `import { helper } from '../utils'`
 - Import paths with an extension, including the `.js` name of a TypeScript file: `import { db } from './db.js'` loads `db.ts`
@@ -201,17 +207,28 @@ and the accuracy benchmark.
   Calls through traits, interfaces or dynamic dispatch, reflection, macros
   and generated code can be missed. Rust paths such as `Edge::new()` and
   Java or C# static calls such as `Widget.create()` do not count as uses
-  of `Edge` or `Widget`. If several files define a name and none of them
-  is in scope, no edge is created; if two of them are in scope, the
-  reference links only to the first in path order. Java, C# and Go
-  imports are not followed, so in those languages only the same file is
-  in scope. Rust paths into another crate of a workspace, such as
-  `use ignore::gitignore::Gitignore`, are not followed either.
+  of `Edge` or `Widget`. If the project defines a name more than once and
+  none of the definitions is in scope, no edge is created, even if only
+  one of them is of a kind the reference can name. If several are in
+  scope, the reference links only to one of the likeliest kind, the first
+  in path order. Java, C# and Go imports are not followed, so in those
+  languages only the same file is in scope: in C#, a property
+  `public Basket Basket { get; set; }` leaves the uses of the class
+  `Basket` in other files unlinked. Rust paths into another crate of a
+  workspace, such as `use ignore::gitignore::Gitignore`, are not followed
+  either.
 - **Project-wide matches can be wrong.** The last resolution step links
-  any use of a name with a single definition in the project, even where
-  the code means a library member of the same name. In spring-petclinic,
-  Testcontainers' `DockerImageName.parse(...)` links to
-  `PetTypeFormatter.parse`.
+  any use of a name with a single definition in the project, of a kind
+  the use can name, even where the code means a library member of the
+  same name. In spring-petclinic, Testcontainers'
+  `DockerImageName.parse(...)` links to the method `PetTypeFormatter.parse`.
+- **Kinds follow the syntax.** In Java and C#, a call links only to a
+  method, so a C# call through a delegate property is not linked. In
+  TypeScript and JavaScript, a member access does not link to a `const`,
+  so a call through a namespace import to an exported `const` function
+  (`utils.helper()`) is not linked. In Go, a field selector does not name
+  a type, so the embedded field in `w.basicWriter.Header()` is not a use
+  of the type `basicWriter`.
 - **File-level answers.** The graph records which files reference a
   definition, not on which lines.
 - **In Rust, Go and TypeScript, a type's own file counts as a use of it**,
