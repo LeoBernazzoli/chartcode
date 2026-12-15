@@ -518,23 +518,51 @@ struct Definitions {
 
 impl Definitions {
     /// The code definitions in the graph, in the order [`add_definitions`]
-    /// indexes them, except that those of `file` come last, in `file_ids`
-    /// order: only their order among themselves matters for the references
-    /// of `file`.
+    /// indexes them: file by file, in the order of the file nodes, which
+    /// `init` adds in the order it reads the files, and in each file
+    /// oldest first, except that those of `file` come in `file_ids` order.
+    /// The order decides between same-named definitions in one scope, and
+    /// the scope in which a base class is looked up can be another file's
+    /// (see [`Definitions::lineage`]), which can include `file`.
     fn from_graph(kg: &KnowledgeGraph, file: &str, file_ids: &[NodeId]) -> Self {
-        let mut others: Vec<(&Node, &str)> = kg
-            .all_nodes()
+        let mut by_file: HashMap<&str, Vec<&Node>> = HashMap::new();
+        for node in kg.all_nodes() {
+            if let Source::CodeAnalysis { file: path } = &node.source
+                && path != file
+            {
+                by_file.entry(path.as_str()).or_default().push(node);
+            }
+        }
+        for nodes in by_file.values_mut() {
+            nodes.sort_unstable_by_key(|node| node.id);
+        }
+        let in_file = file_ids.iter().filter_map(|&id| kg.get_node(id)).collect();
+        by_file.insert(file, in_file);
+
+        let mut file_nodes = kg.nodes_by_type("File");
+        file_nodes.sort_unstable_by_key(|node| node.id);
+        let mut file_order: Vec<&str> = file_nodes
+            .iter()
             .filter_map(|node| match &node.source {
-                Source::CodeAnalysis { file: path } if path != file => Some((node, path.as_str())),
+                Source::CodeAnalysis { file } => Some(file.as_str()),
                 _ => None,
             })
             .collect();
-        others.sort_unstable_by_key(|(node, _)| node.id);
-        let in_file = file_ids.iter().filter_map(|&id| kg.get_node(id));
+        // Definitions of files without a file node, if any, come last.
+        let listed: HashSet<&str> = file_order.iter().copied().collect();
+        let mut rest: Vec<&str> = by_file
+            .keys()
+            .copied()
+            .filter(|path| !listed.contains(path))
+            .collect();
+        rest.sort_unstable_by_key(|path| by_file[path].first().map(|node| node.id));
+        file_order.extend(rest);
 
         let mut defs = Definitions::default();
-        for (node, path) in others.into_iter().chain(in_file.map(|node| (node, file))) {
-            defs.add(node.id, &node.name, &node.node_type, &node.definition, path);
+        for path in file_order {
+            for node in by_file.remove(path).unwrap_or_default() {
+                defs.add(node.id, &node.name, &node.node_type, &node.definition, path);
+            }
         }
         defs
     }
@@ -2788,6 +2816,61 @@ class sdist(orig.sdist):
         assert_eq!(
             references_from(&kg, "app/sdist.py"),
             named(&[("calls", "sdist.files"), ("reads", "sdist")])
+        );
+    }
+
+    #[test]
+    fn test_reindex_keeps_the_definitions_of_the_file_in_their_place() {
+        let dir = tempdir().unwrap();
+        // base.py imports a `Mixin` from mixins.py and one from more.py:
+        // the base of `Base` is the first that `init` read, in mixins.py,
+        // whose `Child` derives from `Base`. Indexing mixins.py again must
+        // not move its definitions after more.py's.
+        let mixins = "\
+from app.base import Base
+
+
+class Mixin:
+    def save(self):
+        pass
+
+
+class Child(Base):
+    def run(self):
+        self.save()
+";
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "app/base.py",
+                    "\
+from app.mixins import Mixin
+from app.more import Mixin
+
+
+class Base(Mixin):
+    pass
+",
+                ),
+                ("app/mixins.py", mixins),
+                (
+                    "app/more.py",
+                    "class Mixin:\n    def save(self):\n        pass\n",
+                ),
+            ],
+        );
+        let mut kg = indexed_from_scratch(dir.path());
+        assert_eq!(
+            referencing_files(&kg, "save", "app/mixins.py"),
+            ["app/mixins.py"]
+        );
+
+        reindex_file(&mut kg, dir.path(), "app/mixins.py", mixins);
+
+        assert_eq!(
+            without_ids(&kg),
+            without_ids(&indexed_from_scratch(dir.path()))
         );
     }
 
