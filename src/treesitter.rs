@@ -442,7 +442,9 @@ fn extract_entity_universal(
 
     // Prefix field names with parent type (like Rust Node.confidence)
     let name = match parent_type {
-        Some(parent) if entity_type == "Field" => format!("{}.{}", parent, name),
+        Some(parent) if entity_type == "Field" && !is_type_literal_member(node) => {
+            format!("{}.{}", parent, name)
+        }
         _ => name,
     };
 
@@ -465,6 +467,14 @@ fn extract_entity_universal(
         line_start: node.start_position().row + 1,
         line_end: node.end_position().row + 1,
     });
+}
+
+/// Whether `node` is a property of a TypeScript type literal, such as
+/// `size` in `f(o: { size: number })` or `a` in `opts: { a: number }`. It
+/// belongs to that anonymous type, not to the class or interface around
+/// it, so it keeps its own name.
+fn is_type_literal_member(node: &tree_sitter::Node) -> bool {
+    node.kind() == "property_signature" && node.parent().is_some_and(|p| p.kind() == "object_type")
 }
 
 fn find_variable_declarator_name(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
@@ -3224,6 +3234,69 @@ class Tile extends Mixin<Square> {
                 (7, RefType::MethodCall, "paint", square),
                 (7, RefType::ReadsField, "size", square),
                 (13, RefType::MethodCall, "draw", &["Tile", "Mixin"]),
+            ])
+        );
+    }
+
+    /// The members parsed from `code` in `file`: name, kind and owner of
+    /// each type, field and method.
+    fn members(code: &str, file: &str) -> Vec<(String, String, Option<String>)> {
+        let (entities, _) = parse_file(code, file);
+        entities
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.entity_type.as_str(),
+                    "Struct" | "Trait" | "Field" | "Method"
+                )
+            })
+            .map(|e| {
+                let owner = member_owner(&e.name, &e.entity_type, &e.definition);
+                (
+                    e.name.clone(),
+                    e.entity_type.clone(),
+                    owner.map(str::to_string),
+                )
+            })
+            .collect()
+    }
+
+    fn owned(expected: &[(&str, &str, Option<&str>)]) -> Vec<(String, String, Option<String>)> {
+        expected
+            .iter()
+            .map(|(name, kind, owner)| {
+                (
+                    name.to_string(),
+                    kind.to_string(),
+                    owner.map(str::to_string),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_parse_file_typescript_type_literal_properties_belong_to_no_class() {
+        // The properties of a type literal are not fields of the class or
+        // interface around it: `this.client` in `Sdk` is not the `client`
+        // of its constructor's parameter.
+        let code = r#"class Sdk {
+  constructor(args?: { client?: Client; key?: string }) {}
+}
+
+interface Options {
+  retry: { count: number };
+}
+"#;
+        assert_eq!(
+            members(code, "src/sdk.ts"),
+            owned(&[
+                ("Sdk", "Struct", None),
+                ("constructor", "Method", Some("Sdk")),
+                ("client", "Field", None),
+                ("key", "Field", None),
+                ("Options", "Trait", None),
+                ("Options.retry", "Field", Some("Options")),
+                ("count", "Field", None),
             ])
         );
     }
