@@ -230,6 +230,12 @@ and the accuracy benchmark.
   (`utils.helper()`) is not linked. In Go, a field selector does not name
   a type, so the embedded field in `w.basicWriter.Header()` is not a use
   of the type `basicWriter`.
+- **JSX tags are not uses.** In `.jsx` and `.tsx` files, rendering
+  `<Button />` does not count as a use of `Button`. A file that imports
+  `Button` by name (`import { Button } from './Button'`) still links to it
+  through the import, but a component rendered in its own file, or
+  imported as a default export, gets no edge. The code in braces is read
+  like any other code.
 - **File-level answers.** The graph records which files reference a
   definition, not on which lines.
 - **In Rust, Go and TypeScript, a type's own file counts as a use of it**,

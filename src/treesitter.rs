@@ -13,11 +13,7 @@ pub fn parse_file(source: &str, file_path: &str) -> (Vec<CodeEntity>, Vec<CodeRe
 /// The language of the source file at `file_path`, from its extension, if
 /// it is one that [`parse_file`] parses.
 pub fn language_of(file_path: &str) -> Option<LangStyle> {
-    let ext = std::path::Path::new(file_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    match ext {
+    match extension_of(file_path) {
         "rs" => Some(LangStyle::Rust),
         "py" => Some(LangStyle::Python),
         "ts" | "tsx" => Some(LangStyle::TypeScript),
@@ -27,6 +23,14 @@ pub fn language_of(file_path: &str) -> Option<LangStyle> {
         "cs" => Some(LangStyle::CSharp),
         _ => None,
     }
+}
+
+/// The extension of the file at `file_path`, or "" if it has none.
+fn extension_of(file_path: &str) -> &str {
+    std::path::Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
 }
 
 /// A language that [`parse_file`] parses.
@@ -42,11 +46,21 @@ pub enum LangStyle {
 }
 
 impl LangStyle {
-    /// The tree-sitter grammar of the language.
-    fn grammar(self) -> Language {
+    /// The tree-sitter grammar that parses the language's source file at
+    /// `file_path`.
+    ///
+    /// A `.tsx` file is TypeScript with JSX. The TypeScript grammar reads
+    /// a tag such as `<span>` as the start of a type assertion, and can
+    /// lose the definitions after it. The TSX grammar parses JSX, but has
+    /// no `<T>x` type assertions, which TypeScript does not allow in a
+    /// `.tsx` file either.
+    fn grammar(self, file_path: &str) -> Language {
         match self {
             LangStyle::Rust => tree_sitter_rust::LANGUAGE.into(),
             LangStyle::Python => tree_sitter_python::LANGUAGE.into(),
+            LangStyle::TypeScript if extension_of(file_path) == "tsx" => {
+                tree_sitter_typescript::LANGUAGE_TSX.into()
+            }
             LangStyle::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             LangStyle::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             LangStyle::Go => tree_sitter_go::LANGUAGE.into(),
@@ -64,7 +78,7 @@ fn parse_with_style(
 ) -> (Vec<CodeEntity>, Vec<CodeReference>) {
     let mut parser = Parser::new();
     parser
-        .set_language(&style.grammar())
+        .set_language(&style.grammar(file_path))
         .expect("Error loading grammar");
 
     let tree = match parser.parse(source, None) {
@@ -2461,6 +2475,144 @@ export const MAX_USERS = 100;
                 .any(|r| r.target_name == "findById" && r.ref_type == RefType::MethodCall),
             "Should find method call: {:?}",
             refs
+        );
+    }
+
+    #[test]
+    fn test_parse_file_tsx_indexes_a_function_after_jsx() {
+        // The TypeScript grammar reads `<h1` as the start of a type
+        // assertion, and loses `Greeting`.
+        let code = r#"
+const header = <h1 className="title">Hello</h1>;
+
+export function Greeting(props: GreetingProps) {
+    return <p>{props.name}</p>;
+}
+"#;
+        let (entities, _) = parse_file(code, "src/Greeting.tsx");
+        assert_eq!(
+            definitions_of(&entities),
+            [("Const", "header"), ("Function", "Greeting")]
+        );
+    }
+
+    #[test]
+    fn test_parse_file_tsx_jsx_tags_are_not_type_uses() {
+        let code = r#"
+export function Panel(props: PanelProps) {
+    return (
+        <section className="panel" onClick={() => track(props.id)}>
+            <Title text={props.title} />
+            <span>{format(props.body)}</span>
+        </section>
+    );
+}
+"#;
+        let (_, refs) = parse_file(code, "src/Panel.tsx");
+        // Not `section`, `className`, `Title` or `span`.
+        let mut type_uses: Vec<&str> = refs_of(&refs, &[RefType::UsesType])
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        type_uses.dedup();
+        assert_eq!(type_uses, ["PanelProps"]);
+        // The code in braces is read as anywhere else.
+        assert_eq!(
+            refs_of(&refs, &[RefType::Calls, RefType::ReadsField]),
+            [
+                ("track", RefType::Calls),
+                ("id", RefType::ReadsField),
+                ("title", RefType::ReadsField),
+                ("format", RefType::Calls),
+                ("body", RefType::ReadsField),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_file_tsx_reads_typescript_as_a_ts_file() {
+        // The TSX grammar is the TypeScript grammar with JSX added: code
+        // without JSX gives the same definitions and references.
+        let code = r#"
+import { Database, type Row } from './db';
+export { Role as UserRole } from './roles';
+
+export interface User {
+    id: number;
+    name: string;
+}
+
+export enum Status {
+    Active = "active",
+}
+
+export type UserId = User['id'];
+
+export class UserRepository {
+    private db: Database;
+    count = 0;
+
+    findById(id: UserId): User | undefined {
+        this.count += 1;
+        return this.db.query<Row>(id);
+    }
+}
+
+export const MAX_USERS = 100;
+
+export function processUser(repo: UserRepository): void {
+    const user = repo.findById(1);
+    console.log(user?.name, Status.Active);
+    notify(user);
+}
+"#;
+        let parse = |path: &str| {
+            let (entities, refs) = parse_file(code, path);
+            let entities: Vec<_> = entities
+                .into_iter()
+                .map(|e| {
+                    (
+                        e.entity_type,
+                        e.name,
+                        e.definition,
+                        e.line_start,
+                        e.line_end,
+                    )
+                })
+                .collect();
+            let refs: Vec<_> = refs
+                .into_iter()
+                .map(|r| (r.target_name, r.ref_type, r.source_line))
+                .collect();
+            (entities, refs)
+        };
+        let ts = parse("src/user.ts");
+        // The whole file is read, to the last call.
+        assert!(ts.1.iter().any(|r| r.0 == "notify"), "{:?}", ts.1);
+        assert_eq!(parse("src/user.tsx"), ts);
+    }
+
+    #[test]
+    fn test_parse_file_ts_keeps_angle_bracket_type_assertions() {
+        // A `.ts` file keeps the TypeScript grammar. The TSX grammar would
+        // read `<Widget>` as a JSX tag and lose the rest of the file.
+        let code = r#"
+const widget = <Widget>load();
+
+export function after(): Widget {
+    return widget;
+}
+"#;
+        let (entities, refs) = parse_file(code, "src/widget.ts");
+        assert_eq!(
+            definitions_of(&entities),
+            [("Const", "widget"), ("Function", "after")]
+        );
+        assert!(
+            refs.iter().any(|r| r.target_name == "Widget"
+                && r.ref_type == RefType::UsesType
+                && r.source_line == 2),
+            "{refs:?}"
         );
     }
 
